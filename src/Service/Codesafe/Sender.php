@@ -34,6 +34,7 @@ use function apcu_fetch;
 use function apcu_inc;
 use function apcu_store;
 use function array_chunk;
+use function array_is_list;
 use function array_replace;
 use function array_slice;
 use function array_values;
@@ -228,8 +229,9 @@ class Sender extends Service
 	
 	/**
 	 * Batches one flush posts while the client still waits for its response
-	 * (waits(): mod_php, CGI): one, the oldest batch (oldestFirst()), the rest
-	 * kept for a later request; no kept batch rides along
+	 * (waits(): mod_php, CGI): one, the oldest kept batch first in it
+	 * (takeKept()), the rest kept for a later request; no kept batch rides
+	 * along after it
 	 */
 	public const int POSTS_WAITING = 1;
 	
@@ -933,7 +935,10 @@ class Sender extends Service
 	 * EVERY request, so uncaught errors that reached only the Events service
 	 * are reported even when nothing was captured through the sender. Every
 	 * event goes, in batches of BATCH_MAX events and BATCH_BYTES at most,
-	 * POSTS_MAX of them posted; the rest wait in the spool, in parts it takes.
+	 * POSTS_MAX of them posted (POSTS_WAITING while the client waits); the
+	 * rest wait in the spool, in parts it takes. The oldest kept batch goes
+	 * first where the client waits and on a request with nothing of its own
+	 * (takeKept()).
 	 */
 	public function flush(): void
 	{
@@ -1027,26 +1032,35 @@ class Sender extends Service
 		{
 			$posts = 0;
 			$waits = $this->waits();
-			foreach(array_chunk($this->buildBatch(), self::BATCH_MAX) as $batch)
+			$queued = $this->buildBatch();
+			// a batch kept earlier goes first: in the one post a waiting client pays for, and on a request with nothing of its own
+			$kept = $waits || $queued === [] ? $this->takeKept() : null;
+			$events = $kept === null ? null : json_decode($kept, true);
+			if(is_array($events) && array_is_list($events))
+			{
+				$queued = [...$events, ...$queued];
+			}
+			elseif($kept !== null)
+			{
+				// an OTLP body cannot take the request's events in: posted as it is, the one post a waiting client pays for
+				$this->send($kept);
+				$posts++;
+			}
+			foreach(array_chunk($queued, self::BATCH_MAX) as $batch)
 			{
 				foreach($this->parts($batch, self::BATCH_BYTES) as [$json, $errors])
 				{
 					// past the bound, or once codesafe has not taken a batch: kept for a later request in parts the spool takes, never posted now
 					if($this->holding || $posts >= ($waits ? self::POSTS_WAITING : self::POSTS_MAX))
 					{
-						foreach($this->parts($errors, Spool::MAX_BATCH_BYTES) as [$kept])
+						foreach($this->parts($errors, Spool::MAX_BATCH_BYTES) as [$part])
 						{
-							$this->spool()?->keep($kept);
+							$this->spool()?->keep($part);
 						}
 						
 						continue;
 					}
-					// the client waits for this one post: a batch kept earlier goes first
-					$json = $waits ? $this->oldestFirst($json) : $json;
-					if($json !== null)
-					{
-						$this->send($json);
-					}
+					$this->send($json);
 					$posts++;
 				}
 			}
@@ -1677,7 +1691,7 @@ class Sender extends Service
 		
 		// codesafe answered: one kept batch rides along — at most one extra
 		// post per request until the spool is empty, and only once the client
-		// has its response: a client that waits pays for one post (oldestFirst())
+		// has its response: a client that waits pays for one post (takeKept())
 		if($status >= 200 && $status < 300 && $this->carried === false && $this->waits() === false)
 		{
 			$kept = $spool?->take();
@@ -1718,21 +1732,21 @@ class Sender extends Service
 	}
 	
 	/**
-	 * The batch the one post a waiting client pays for carries: while the
-	 * spool holds batches, the oldest of them, $json kept behind it, so the
-	 * spool drains where the response is never finished early; else $json.
-	 * Null where another request took the spool's batches, $json among them,
-	 * meanwhile: nothing is left to post
+	 * The oldest batch the spool keeps, taken for this flush's first post:
+	 * where the client waits its one post carries it ahead of the request's
+	 * own, so the spool drains where the response is never finished early,
+	 * and a request with nothing of its own drains one. Null while the posts
+	 * are held back, or where nothing is kept
 	 */
-	protected function oldestFirst(
-		string $json,
-	): ?string
+	protected function takeKept(): ?string
 	{
 		$spool = $this->spool();
-		if($spool === null || $spool->size() === 0 || $spool->backingOff() || $spool->keep($json) === false)
+		if($spool === null || $spool->size() === 0 || $spool->backingOff())
 		{
-			return $json;
+			return null;
 		}
+		// no second kept batch rides along after this flush's first post
+		$this->carried = true;
 		
 		return $spool->take();
 	}

@@ -60,6 +60,7 @@ use function str_contains;
 use function str_repeat;
 use function str_starts_with;
 use function strlen;
+use function substr;
 
 use const E_WARNING;
 use const JSON_THROW_ON_ERROR;
@@ -2352,10 +2353,13 @@ class Sender extends Test
 	
 	/**
 	 * RULE: while the client still waits for its response, a flush posts one
-	 * batch: the oldest the spool keeps, the request's own kept behind it, or
-	 * the request's own where nothing is kept; the rest waits in the spool
-	 * and no kept batch rides along. Falsify: post up to four and take a kept
-	 * batch along — the client waits for every post.
+	 * batch: the oldest kept batch's events first in it, then as many of the
+	 * request's own as fit; the rest waits in the spool and no kept batch
+	 * rides along. An OTLP body kept earlier takes no events in: it is the
+	 * one post, the request's own kept behind it. Falsify: post up to four
+	 * and take a kept batch along — the client waits for every post; post
+	 * the kept batch alone and keep the request's own behind it — one in,
+	 * one out, and the backlog never shrinks.
 	 */
 	public function whileTheClientWaitsAFlushPostsOneBatch(): bool
 	{
@@ -2372,14 +2376,31 @@ class Sender extends Test
 			$alone->flush();
 			$kept = [(array)json_decode((string)$spool->take(), true), (array)json_decode((string)$spool->take(), true)];
 			$spool->keep('["kept one"]');
-			$behind = $this->makePostingSender([], $spool, waiting: true);
-			$behind->queueMessages(10);
-			$behind->flush();
-			$after = (array)json_decode((string)$spool->take(), true);
+			$beside = $this->makePostingSender([], $spool, waiting: true);
+			$beside->queueMessages(60, 40);
+			$beside->flush();
+			$behind = (string)$spool->take();
+			$after = (array)json_decode($behind, true);
+			// the request's own the spool kept goes out again as it was kept, byte for byte
+			$spool->keep($behind);
+			$again = $this->makePostingSender([], $spool, waiting: true);
+			$again->queueMessages(1);
+			$again->flush();
+			$spool->keep('{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"body":{"stringValue":"kept otlp"}}]}]}]}');
+			$otlp = $this->makePostingSender([], $spool, otlp: true, waiting: true);
+			$otlp->queueMessages(5);
+			$otlp->flush();
+			$otlpAfter = (array)json_decode((string)$spool->take(), true);
 			
 			return self::sizes($alone->posted) === [50] && self::sentMessages($alone->posted) === self::numbered(0, 49)
 				&& self::sentMessages($kept) === self::numbered(50, 119)
-				&& $behind->posted === [['kept one']] && self::sentMessages([$after]) === self::numbered(0, 9) && $spool->size() === 0;
+				&& self::sizes($beside->posted) === [50] && ($beside->posted[0][0] ?? null) === 'kept one'
+				&& self::sentMessages($beside->posted) === self::numbered(0, 48)
+				&& self::sentMessages([$after]) === self::numbered(49, 59)
+				&& count($again->bodies) === 1 && str_starts_with($again->bodies[0], substr($behind, 0, -1) . ',')
+				&& count($otlp->posted) === 1 && ($otlp->posted[0]['resourceLogs'][0]['scopeLogs'][0]['logRecords'][0]['body']['stringValue'] ?? null) === 'kept otlp'
+				&& count($otlpAfter['resourceLogs'][0]['scopeLogs'][0]['logRecords'] ?? []) === 5
+				&& $spool->size() === 0;
 		}
 		finally
 		{
@@ -2388,14 +2409,56 @@ class Sender extends Test
 	}
 	
 	/**
-	 * A sender that keeps every batch it posts, decoded, its transport
+	 * RULE: a request with nothing of its own to report posts the oldest kept
+	 * batch, one a request, whether its client waits or not; while the posts
+	 * are held back nothing is posted and the spool keeps its order, the
+	 * request's own behind the batch kept earlier. Falsify: post only beside
+	 * a request's own events — after an outage, requests that report nothing
+	 * move nothing and the backlog waits out the spool's hour; take the
+	 * kept batch while held back — it is kept again in one with the
+	 * request's own.
+	 */
+	public function aRequestWithNothingQueuedPostsOneKeptBatch(): bool
+	{
+		if(function_exists('apcu_enabled') === false || apcu_enabled() === false)
+		{
+			throw new SkipException('APCu unavailable');
+		}
+		$spool = new CodesafeSpool(self::SPOOL);
+		$spool->clear();
+		try
+		{
+			$spool->keep('["kept one"]');
+			$spool->keep('["kept two"]');
+			$spool->keep('["kept three"]');
+			$waiting = $this->makePostingSender([], $spool, waiting: true);
+			$waiting->flush();
+			$cli = $this->makePostingSender([], $spool);
+			$cli->flush();
+			$spool->backOff();
+			$held = $this->makePostingSender([], $spool, waiting: true);
+			$held->queueMessages(2);
+			$held->flush();
+			$order = [(array)json_decode((string)$spool->take(), true), (array)json_decode((string)$spool->take(), true)];
+			
+			return $waiting->posted === [['kept one']] && $cli->posted === [['kept two']] && $held->posted === []
+				&& $order[0] === ['kept three'] && self::sentMessages([$order[1]]) === self::numbered(0, 1) && $spool->size() === 0;
+		}
+		finally
+		{
+			$spool->clear();
+		}
+	}
+	
+	/**
+	 * A sender that keeps every batch it posts, decoded and as sent, its transport
 	 * answering $answers in turn ([status, sent], 202 once they run out);
 	 * never released, as a CLI run is not, its spool $spool or none; with
 	 * $otlp it posts to an OTLP collector; with $waiting its client waits for
 	 * the flush, as a web request's under mod_php does
 	 *
 	 * @param list<array{int, bool}> $answers
-	 * @return CodesafeSender&object{posted: list<array>, queueMessages: callable(int, int): void}
+	 * @return CodesafeSender&object{posted: list<array>, bodies: list<string>, queueMessages: callable(int, int): void}
 	 */
 	protected function makePostingSender(
 		array $answers = [],
@@ -2417,6 +2480,9 @@ class Sender extends Test
 		{
 			/** @var list<array> every batch posted, decoded, in order */
 			public array $posted = [];
+			
+			/** @var list<string> every batch posted, as it went out */
+			public array $bodies = [];
 			
 			protected int $queued = 0;
 			
@@ -2448,6 +2514,7 @@ class Sender extends Test
 			): array
 			{
 				$this->posted[] = (array)json_decode($json, true);
+				$this->bodies[] = $json;
 				
 				return array_shift($this->answers) ?? [202, true];
 			}
