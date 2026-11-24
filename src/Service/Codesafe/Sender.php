@@ -33,6 +33,7 @@ use function apcu_enabled;
 use function apcu_fetch;
 use function apcu_inc;
 use function apcu_store;
+use function array_chunk;
 use function array_replace;
 use function array_slice;
 use function array_values;
@@ -211,6 +212,20 @@ class Sender extends Service
 	 */
 	public const int QUEUE_MAX = 100;
 	
+	/** events in one batch at most: codesafe refuses a bigger batch whole, and a 4xx is never posted again */
+	public const int BATCH_MAX = 50;
+	
+	/** a batch's body at most, bytes: codesafe answers a bigger one 413, so one over it goes in halves */
+	public const int BATCH_BYTES = 262144;
+	
+	/**
+	 * Batches one flush posts at most: the queue's 2 × QUEUE_MAX events
+	 * are four. Each post waits the transport's timeout at most (1 s by
+	 * default); past the bound, and once codesafe has not taken a batch, the
+	 * rest are kept in the spool without a post
+	 */
+	public const int POSTS_MAX = 4;
+	
 	/**
 	 * How long a batch codesafe did not take waits before its one retry, ms —
 	 * after fastcgi_finish_request() only, so the visitor never waits for it;
@@ -354,6 +369,12 @@ class Sender extends Service
 	protected ?SplObjectStorage $seen = null;
 	
 	protected static bool $flushing = false;
+	
+	/** whether this flush posts no more: codesafe has not taken one of its batches */
+	protected bool $holding = false;
+	
+	/** whether this flush took a kept batch along already: one a flush */
+	protected bool $carried = false;
 	
 	/**
 	 * Set while terminate() flushes: the response has ended, so the route
@@ -900,10 +921,12 @@ class Sender extends Service
 	}
 	
 	/**
-	 * Builds and posts the batch. Application::handleShutdown() invokes this
+	 * Builds and posts the batches. Application::handleShutdown() invokes this
 	 * explicitly after the response and the post-response callbacks — for
 	 * EVERY request, so uncaught errors that reached only the Events service
-	 * are reported even when nothing was captured through the sender.
+	 * are reported even when nothing was captured through the sender. Every
+	 * event goes, in batches of BATCH_MAX events and BATCH_BYTES at most,
+	 * POSTS_MAX of them posted; the rest wait in the spool, in parts it takes.
 	 */
 	public function flush(): void
 	{
@@ -990,16 +1013,30 @@ class Sender extends Service
 		}
 		
 		self::$flushing = true;
+		$this->holding = false;
+		$this->carried = false;
 		
 		try
 		{
-			$errors = $this->buildBatch();
-			
-			if($errors !== [])
+			$posts = 0;
+			foreach(array_chunk($this->buildBatch(), self::BATCH_MAX) as $batch)
 			{
-				$this->send((string)json_encode(
-					$this->getOtlpUrl() !== '' ? Otlp::request($errors) : $errors,
-					JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR));
+				foreach($this->parts($batch, self::BATCH_BYTES) as [$json, $errors])
+				{
+					// past the bound, or once codesafe has not taken a batch: kept for a later request in parts the spool takes, never posted now
+					if($this->holding || $posts >= self::POSTS_MAX)
+					{
+						foreach($this->parts($errors, Spool::MAX_BATCH_BYTES) as [$kept])
+						{
+							$this->spool()?->keep($kept);
+						}
+						
+						continue;
+					}
+					
+					$this->send($json);
+					$posts++;
+				}
 			}
 		}
 		catch(Throwable)
@@ -1012,6 +1049,30 @@ class Sender extends Service
 			$this->seen = null;
 			self::$flushing = false;
 		}
+	}
+	
+	/**
+	 * A batch in parts, each its body as posted (JSON or OTLP) and its
+	 * events: the batch whole, or halved until each body is within $bytes or
+	 * holds one event
+	 *
+	 * @param list<array> $errors
+	 * @return list<array{string, list<array>}>
+	 */
+	protected function parts(
+		array $errors,
+		int $bytes,
+	): array
+	{
+		$json = (string)json_encode($this->getOtlpUrl() !== '' ? Otlp::request($errors) : $errors,
+			JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+		if(count($errors) < 2 || strlen($json) <= $bytes)
+		{
+			return [[$json, $errors]];
+		}
+		$half = intdiv(count($errors), 2);
+		
+		return [...$this->parts(array_slice($errors, 0, $half), $bytes), ...$this->parts(array_slice($errors, $half), $bytes)];
 	}
 	
 	/**
@@ -1594,6 +1655,8 @@ class Sender extends Service
 		}
 		if(self::retryable($status, $sent))
 		{
+			// the flush posts nothing more: without APCu each post would wait for the same answer
+			$this->holding = true;
 			$spool?->keep($json);
 			$spool?->backOff();
 			
@@ -1602,11 +1665,12 @@ class Sender extends Service
 		
 		// codesafe answered: one kept batch rides along — at most one extra
 		// post per request until the spool is empty
-		if($status >= 200 && $status < 300)
+		if($status >= 200 && $status < 300 && $this->carried === false)
 		{
 			$kept = $spool?->take();
 			if($kept !== null)
 			{
+				$this->carried = true;
 				[$status, $sent] = $this->transmit($kept);
 				if(self::retryable($status, $sent))
 				{

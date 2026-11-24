@@ -18,8 +18,10 @@ use Ovos\Exception\NotFoundException\FileNotFoundException;
 use Ovos\Exception\Priority;
 use Ovos\Request;
 use Ovos\Service\Codesafe\Otlp;
+use Ovos\Service\Codesafe\Payload as CodesafePayload;
 use Ovos\Service\Codesafe\Rollup as CodesafeRollup;
 use Ovos\Service\Codesafe\Sender as CodesafeSender;
+use Ovos\Service\Codesafe\Spool as CodesafeSpool;
 use Ovos\Service\Codesafe\Untracked;
 use Ovos\Service\Events;
 use Ovos\Service\Logger;
@@ -36,7 +38,10 @@ use function array_column;
 use function array_filter;
 use function array_key_exists;
 use function array_keys;
+use function array_map;
+use function array_merge;
 use function array_push;
+use function array_shift;
 use function array_slice;
 use function bin2hex;
 use function count;
@@ -50,9 +55,11 @@ use function Ovos\container;
 use function preg_match;
 use function preg_quote;
 use function random_bytes;
+use function range;
 use function str_contains;
 use function str_repeat;
 use function str_starts_with;
+use function strlen;
 
 use const E_WARNING;
 use const JSON_THROW_ON_ERROR;
@@ -66,6 +73,9 @@ use const JSON_UNESCAPED_SLASHES;
  */
 class Sender extends Test
 {
+	/** the fixture prefix the posting sender's spool is kept under */
+	protected const string SPOOL = 'zz-sender-posts-test';
+	
 	/**
 	 * The release announce (SENDER.md §7): the body is the label the events
 	 * carry — its first line, capped like the column — the source (this
@@ -2237,5 +2247,220 @@ class Sender extends Test
 				$this->app = $app;
 			}
 		});
+	}
+	
+	/**
+	 * RULE: a flush posts every event it holds, in its order, in batches
+	 * codesafe takes: 50 events at most, as codesafe refuses a bigger batch
+	 * whole with a 400 that is never posted again, and a body over 256 KB in
+	 * halves; once codesafe has not taken a batch the flush posts no other.
+	 * Falsify: post the queue as one batch — one post of 150 events; keep
+	 * the first half of a big batch — 25 of 50 leave; halve a single event
+	 * — the flush never ends; post on after a refusal — the second batch is
+	 * posted; carry the refusal into the next flush of a long-lived service
+	 * — that flush posts nothing; batch the plain JSON alone — an OTLP
+	 * collector gets one request of 60 records.
+	 */
+	public function aFlushPostsEveryEventInBatchesCodesafeTakes(): bool
+	{
+		$plain = $this->makePostingSender();
+		$plain->queueMessages(150);
+		$plain->flush();
+		$big = $this->makePostingSender();
+		$big->queueMessages(50, 8000);
+		$big->flush();
+		$alone = $this->makePostingSender();
+		$alone->queueMessages(1, 300000);
+		$alone->flush();
+		$refused = $this->makePostingSender([[503, true]]);
+		$refused->queueMessages(150);
+		$refused->flush();
+		$afterRefusal = self::sizes($refused->posted);
+		$refused->queueMessages(60);
+		$refused->flush();
+		$otlp = $this->makePostingSender(otlp: true);
+		$otlp->queueMessages(60);
+		$otlp->flush();
+		$records = array_map(static fn(array $request): int => count($request['resourceLogs'][0]['scopeLogs'][0]['logRecords'] ?? []), $otlp->posted);
+		
+		return self::sizes($plain->posted) === [50, 50, 50]
+			&& self::sentMessages($plain->posted) === self::numbered(0, 149)
+			&& self::sizes($big->posted) === [25, 25]
+			&& self::sentMessages($big->posted) === self::numbered(0, 49)
+			&& strlen((string)json_encode($big->posted[0])) <= CodesafeSender::BATCH_BYTES
+			&& self::sizes($alone->posted) === [1] && strlen((string)json_encode($alone->posted[0])) > CodesafeSender::BATCH_BYTES
+			&& $afterRefusal === [50]
+			&& self::sizes($refused->posted) === [50, 50, 10]
+			&& self::sentMessages([$refused->posted[1], $refused->posted[2]]) === self::numbered(150, 209)
+			&& $records === [50, 10];
+	}
+	
+	/**
+	 * RULE: a flush posts four batches at most, the queue's own bound; a
+	 * batch past it, or after codesafe has not taken one, waits in the
+	 * spool, halved until each part fits it, and rides along with a later
+	 * post, one kept batch a flush. Falsify: post past the bound — a fifth
+	 * batch is posted; keep a batch whole — the spool refuses it and it is
+	 * gone; take a kept batch along after every batch — both kept batches go
+	 * with the first flush; once a service's lifetime — its next flush takes
+	 * none.
+	 */
+	public function pastFourBatchesTheRestWaitInTheSpool(): bool
+	{
+		if(function_exists('apcu_enabled') === false || apcu_enabled() === false)
+		{
+			throw new SkipException('APCu unavailable');
+		}
+		$spool = new CodesafeSpool(self::SPOOL);
+		$spool->clear();
+		try
+		{
+			$bounded = $this->makePostingSender([], $spool);
+			$bounded->queueMessages(220);
+			$bounded->flush();
+			$kept = $spool->take();
+			$spool->keep('["kept one"]');
+			$spool->keep('["kept two"]');
+			$carrying = $this->makePostingSender([], $spool);
+			$carrying->queueMessages(100);
+			$carrying->flush();
+			$first = $carrying->posted;
+			$carrying->queueMessages(10);
+			$carrying->flush();
+			$drained = $spool->size();
+			$spool->clear();
+			$refused = $this->makePostingSender([[503, true]], $spool);
+			$refused->queueMessages(100, 1500);
+			$refused->flush();
+			$parts = [(array)json_decode((string)$spool->take(), true), (array)json_decode((string)$spool->take(), true)];
+			
+			return self::sizes($bounded->posted) === [50, 50, 50, 50]
+				&& self::sizes($refused->posted) === [50]
+				&& self::sizes($parts) === [25, 25] && self::sentMessages($parts) === self::numbered(50, 99)
+				&& self::sentMessages([(array)json_decode((string)$kept, true)]) === self::numbered(200, 219)
+				&& self::sizes($first) === [50, 1, 50]
+				&& $first[1] === ['kept one']
+				&& self::sizes($carrying->posted) === [50, 1, 50, 10, 1]
+				&& $carrying->posted[4] === ['kept two']
+				&& $drained === 0;
+		}
+		finally
+		{
+			$spool->clear();
+		}
+	}
+	
+	/**
+	 * A sender that keeps every batch it posts, decoded, its transport
+	 * answering $answers in turn ([status, sent], 202 once they run out);
+	 * never released, as a CLI run is not, its spool $spool or none; with
+	 * $otlp it posts to an OTLP collector
+	 *
+	 * @param list<array{int, bool}> $answers
+	 * @return CodesafeSender&object{posted: list<array>, queueMessages: callable(int, int): void}
+	 */
+	protected function makePostingSender(
+		array $answers = [],
+		?CodesafeSpool $spool = null,
+		bool $otlp = false,
+	): CodesafeSender
+	{
+		$config = new ArrayObject([
+			'enabled' => true,
+			'url' => 'https://console.invalid',
+			'key' => 'test-key',
+			'rollups' => false,
+			// no Shield pull from a test
+			'shield' => ['kill' => true],
+		] + ($otlp ? ['otlp_url' => 'https://collector.invalid/v1/logs'] : []));
+		
+		return container()->injectMissing(new class($config, $answers, $spool) extends CodesafeSender
+		{
+			/** @var list<array> every batch posted, decoded, in order */
+			public array $posted = [];
+			
+			protected int $queued = 0;
+			
+			public function __construct(
+				ArrayObject $config,
+				protected array $answers,
+				protected ?CodesafeSpool $fixture,
+			)
+			{
+				parent::__construct($config);
+			}
+			
+			/** $count messages queued, numbered on, each with $pad bytes of extra */
+			public function queueMessages(
+				int $count,
+				int $pad = 0,
+			): void
+			{
+				for($index = 0; $index < $count; $index++)
+				{
+					$this->queue[] = CodesafePayload::fromMessage('message ' . $this->queued++, Priority::ERROR,
+						$pad > 0 ? ['pad' => str_repeat('p', $pad)] : []);
+				}
+			}
+			
+			protected function transmit(
+				string $json,
+			): array
+			{
+				$this->posted[] = (array)json_decode($json, true);
+				
+				return array_shift($this->answers) ?? [202, true];
+			}
+			
+			protected function spool(): ?CodesafeSpool
+			{
+				return $this->fixture;
+			}
+			
+			protected function released(): bool
+			{
+				return false;
+			}
+			
+			// the daily hello and the inventory post on a web flush: never from a test
+			protected function maybeHello(): void
+			{
+			}
+			
+			protected function maybeInventory(): void
+			{
+			}
+		});
+	}
+	
+	/**
+	 * @param list<array> $posted
+	 * @return list<int> how many events each batch holds
+	 */
+	protected static function sizes(
+		array $posted,
+	): array
+	{
+		return array_map(static fn(array $batch): int => count($batch), $posted);
+	}
+	
+	/**
+	 * @param list<array> $posted
+	 * @return list<string> every message the batches hold, in their order
+	 */
+	protected static function sentMessages(
+		array $posted,
+	): array
+	{
+		return array_column(array_merge([], ...$posted), 'message');
+	}
+	
+	/** @return list<string> the messages numbered $from to $to */
+	protected static function numbered(
+		int $from,
+		int $to,
+	): array
+	{
+		return array_map(static fn(int $index): string => 'message ' . $index, range($from, $to));
 	}
 }
