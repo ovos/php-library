@@ -219,12 +219,19 @@ class Sender extends Service
 	public const int BATCH_BYTES = 262144;
 	
 	/**
-	 * Batches one flush posts at most: the queue's 2 × QUEUE_MAX events
-	 * are four. Each post waits the transport's timeout at most (1 s by
-	 * default); past the bound, and once codesafe has not taken a batch, the
-	 * rest are kept in the spool without a post
+	 * Batches one flush posts at most once the client has its response: the
+	 * queue's 2 × QUEUE_MAX events are four. Each post waits the transport's
+	 * timeout at most (1 s by default); past the bound, and once codesafe has
+	 * not taken a batch, the rest are kept in the spool without a post
 	 */
 	public const int POSTS_MAX = 4;
+	
+	/**
+	 * Batches one flush posts while the client still waits for its response
+	 * (waits(): mod_php, CGI): one, the oldest batch (oldestFirst()), the rest
+	 * kept for a later request; no kept batch rides along
+	 */
+	public const int POSTS_WAITING = 1;
 	
 	/**
 	 * How long a batch codesafe did not take waits before its one retry, ms —
@@ -1019,12 +1026,13 @@ class Sender extends Service
 		try
 		{
 			$posts = 0;
+			$waits = $this->waits();
 			foreach(array_chunk($this->buildBatch(), self::BATCH_MAX) as $batch)
 			{
 				foreach($this->parts($batch, self::BATCH_BYTES) as [$json, $errors])
 				{
 					// past the bound, or once codesafe has not taken a batch: kept for a later request in parts the spool takes, never posted now
-					if($this->holding || $posts >= self::POSTS_MAX)
+					if($this->holding || $posts >= ($waits ? self::POSTS_WAITING : self::POSTS_MAX))
 					{
 						foreach($this->parts($errors, Spool::MAX_BATCH_BYTES) as [$kept])
 						{
@@ -1033,8 +1041,12 @@ class Sender extends Service
 						
 						continue;
 					}
-					
-					$this->send($json);
+					// the client waits for this one post: a batch kept earlier goes first
+					$json = $waits ? $this->oldestFirst($json) : $json;
+					if($json !== null)
+					{
+						$this->send($json);
+					}
 					$posts++;
 				}
 			}
@@ -1664,8 +1676,9 @@ class Sender extends Service
 		}
 		
 		// codesafe answered: one kept batch rides along — at most one extra
-		// post per request until the spool is empty
-		if($status >= 200 && $status < 300 && $this->carried === false)
+		// post per request until the spool is empty, and only once the client
+		// has its response: a client that waits pays for one post (oldestFirst())
+		if($status >= 200 && $status < 300 && $this->carried === false && $this->waits() === false)
 		{
 			$kept = $spool?->take();
 			if($kept !== null)
@@ -1691,6 +1704,37 @@ class Sender extends Service
 	protected function released(): bool
 	{
 		return isset($this->app) && $this->app->isResponseFinished();
+	}
+	
+	/**
+	 * Whether the client still waits for this flush's posts: a web request
+	 * of the application whose response has not been finished (mod_php,
+	 * CGI). A CLI run, and a sender built without the application, has no
+	 * one waiting
+	 */
+	protected function waits(): bool
+	{
+		return $this->released() === false && isset($this->app) && $this->app->isInterfaceCli() === false;
+	}
+	
+	/**
+	 * The batch the one post a waiting client pays for carries: while the
+	 * spool holds batches, the oldest of them, $json kept behind it, so the
+	 * spool drains where the response is never finished early; else $json.
+	 * Null where another request took the spool's batches, $json among them,
+	 * meanwhile: nothing is left to post
+	 */
+	protected function oldestFirst(
+		string $json,
+	): ?string
+	{
+		$spool = $this->spool();
+		if($spool === null || $spool->size() === 0 || $spool->backingOff() || $spool->keep($json) === false)
+		{
+			return $json;
+		}
+		
+		return $spool->take();
 	}
 	
 	/** the moment before the retry — RETRY_DELAY_MS; the seam a test skips */

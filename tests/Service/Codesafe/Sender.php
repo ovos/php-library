@@ -2351,10 +2351,48 @@ class Sender extends Test
 	}
 	
 	/**
+	 * RULE: while the client still waits for its response, a flush posts one
+	 * batch: the oldest the spool keeps, the request's own kept behind it, or
+	 * the request's own where nothing is kept; the rest waits in the spool
+	 * and no kept batch rides along. Falsify: post up to four and take a kept
+	 * batch along — the client waits for every post.
+	 */
+	public function whileTheClientWaitsAFlushPostsOneBatch(): bool
+	{
+		if(function_exists('apcu_enabled') === false || apcu_enabled() === false)
+		{
+			throw new SkipException('APCu unavailable');
+		}
+		$spool = new CodesafeSpool(self::SPOOL);
+		$spool->clear();
+		try
+		{
+			$alone = $this->makePostingSender([], $spool, waiting: true);
+			$alone->queueMessages(120);
+			$alone->flush();
+			$kept = [(array)json_decode((string)$spool->take(), true), (array)json_decode((string)$spool->take(), true)];
+			$spool->keep('["kept one"]');
+			$behind = $this->makePostingSender([], $spool, waiting: true);
+			$behind->queueMessages(10);
+			$behind->flush();
+			$after = (array)json_decode((string)$spool->take(), true);
+			
+			return self::sizes($alone->posted) === [50] && self::sentMessages($alone->posted) === self::numbered(0, 49)
+				&& self::sentMessages($kept) === self::numbered(50, 119)
+				&& $behind->posted === [['kept one']] && self::sentMessages([$after]) === self::numbered(0, 9) && $spool->size() === 0;
+		}
+		finally
+		{
+			$spool->clear();
+		}
+	}
+	
+	/**
 	 * A sender that keeps every batch it posts, decoded, its transport
 	 * answering $answers in turn ([status, sent], 202 once they run out);
 	 * never released, as a CLI run is not, its spool $spool or none; with
-	 * $otlp it posts to an OTLP collector
+	 * $otlp it posts to an OTLP collector; with $waiting its client waits for
+	 * the flush, as a web request's under mod_php does
 	 *
 	 * @param list<array{int, bool}> $answers
 	 * @return CodesafeSender&object{posted: list<array>, queueMessages: callable(int, int): void}
@@ -2363,6 +2401,7 @@ class Sender extends Test
 		array $answers = [],
 		?CodesafeSpool $spool = null,
 		bool $otlp = false,
+		bool $waiting = false,
 	): CodesafeSender
 	{
 		$config = new ArrayObject([
@@ -2374,7 +2413,7 @@ class Sender extends Test
 			'shield' => ['kill' => true],
 		] + ($otlp ? ['otlp_url' => 'https://collector.invalid/v1/logs'] : []));
 		
-		return container()->injectMissing(new class($config, $answers, $spool) extends CodesafeSender
+		return container()->injectMissing(new class($config, $answers, $spool, $waiting) extends CodesafeSender
 		{
 			/** @var list<array> every batch posted, decoded, in order */
 			public array $posted = [];
@@ -2385,6 +2424,7 @@ class Sender extends Test
 				ArrayObject $config,
 				protected array $answers,
 				protected ?CodesafeSpool $fixture,
+				protected bool $waiting,
 			)
 			{
 				parent::__construct($config);
@@ -2420,6 +2460,11 @@ class Sender extends Test
 			protected function released(): bool
 			{
 				return false;
+			}
+			
+			protected function waits(): bool
+			{
+				return $this->waiting;
 			}
 			
 			// the daily hello and the inventory post on a web flush: never from a test
