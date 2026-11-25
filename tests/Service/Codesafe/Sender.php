@@ -2353,15 +2353,13 @@ class Sender extends Test
 	
 	/**
 	 * RULE: while the client still waits for its response, a flush posts one
-	 * batch: the oldest kept batch's events first in it, then as many of the
-	 * request's own as fit; the rest waits in the spool and no kept batch
-	 * rides along. An OTLP body kept earlier takes no events in: it is the
-	 * one post, the request's own kept behind it. Falsify: post up to four
-	 * and take a kept batch along — the client waits for every post; post
-	 * the kept batch alone and keep the request's own behind it — one in,
-	 * one out, and the backlog never shrinks.
+	 * batch of the request's own, the rest kept; once codesafe took it, the
+	 * oldest kept batch follows alone, byte for byte, an OTLP body as well.
+	 * Falsify: merge the kept events into the request's body — a refusal or
+	 * a lost answer takes both; no kept batch where the client waits — the
+	 * backlog never drains where the response is never finished early.
 	 */
-	public function whileTheClientWaitsAFlushPostsOneBatch(): bool
+	public function b8WhileTheClientWaitsOneOwnPostThenOneKeptBatch(): bool
 	{
 		if(function_exists('apcu_enabled') === false || apcu_enabled() === false)
 		{
@@ -2371,35 +2369,21 @@ class Sender extends Test
 		$spool->clear();
 		try
 		{
-			$alone = $this->makePostingSender([], $spool, waiting: true);
-			$alone->queueMessages(120);
-			$alone->flush();
-			$kept = [(array)json_decode((string)$spool->take(), true), (array)json_decode((string)$spool->take(), true)];
 			$spool->keep('["kept one"]');
-			$beside = $this->makePostingSender([], $spool, waiting: true);
-			$beside->queueMessages(60, 40);
-			$beside->flush();
-			$behind = (string)$spool->take();
-			$after = (array)json_decode($behind, true);
-			// the request's own the spool kept goes out again as it was kept, byte for byte
-			$spool->keep($behind);
-			$again = $this->makePostingSender([], $spool, waiting: true);
-			$again->queueMessages(1);
-			$again->flush();
-			$spool->keep('{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"body":{"stringValue":"kept otlp"}}]}]}]}');
+			$waiting = $this->makePostingSender([], $spool, waiting: true);
+			$waiting->queueMessages(60);
+			$waiting->flush();
+			$rest = (array)json_decode((string)$spool->take(), true);
+			$otlpBody = '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"body":{"stringValue":"kept otlp"}}]}]}]}';
+			$spool->keep($otlpBody);
 			$otlp = $this->makePostingSender([], $spool, otlp: true, waiting: true);
 			$otlp->queueMessages(5);
 			$otlp->flush();
-			$otlpAfter = (array)json_decode((string)$spool->take(), true);
 			
-			return self::sizes($alone->posted) === [50] && self::sentMessages($alone->posted) === self::numbered(0, 49)
-				&& self::sentMessages($kept) === self::numbered(50, 119)
-				&& self::sizes($beside->posted) === [50] && ($beside->posted[0][0] ?? null) === 'kept one'
-				&& self::sentMessages($beside->posted) === self::numbered(0, 48)
-				&& self::sentMessages([$after]) === self::numbered(49, 59)
-				&& count($again->bodies) === 1 && str_starts_with($again->bodies[0], substr($behind, 0, -1) . ',')
-				&& count($otlp->posted) === 1 && ($otlp->posted[0]['resourceLogs'][0]['scopeLogs'][0]['logRecords'][0]['body']['stringValue'] ?? null) === 'kept otlp'
-				&& count($otlpAfter['resourceLogs'][0]['scopeLogs'][0]['logRecords'] ?? []) === 5
+			return count($waiting->bodies) === 2 && self::sentMessages([$waiting->posted[0]]) === self::numbered(0, 49)
+				&& $waiting->bodies[1] === '["kept one"]'
+				&& self::sentMessages([$rest]) === self::numbered(50, 59)
+				&& count($otlp->bodies) === 2 && $otlp->bodies[1] === $otlpBody
 				&& $spool->size() === 0;
 		}
 		finally
@@ -2409,16 +2393,12 @@ class Sender extends Test
 	}
 	
 	/**
-	 * RULE: a request with nothing of its own to report posts the oldest kept
-	 * batch, one a request, whether its client waits or not; while the posts
-	 * are held back nothing is posted and the spool keeps its order, the
-	 * request's own behind the batch kept earlier. Falsify: post only beside
-	 * a request's own events — after an outage, requests that report nothing
-	 * move nothing and the backlog waits out the spool's hour; take the
-	 * kept batch while held back — it is kept again in one with the
-	 * request's own.
+	 * RULE: a request with nothing queued posts one kept batch, alone, only
+	 * where the application released its client; where the client waits, on
+	 * the CLI and while the posts back off it posts nothing. Falsify: post
+	 * one where the client waits — a plain page waits for codesafe.
 	 */
-	public function aRequestWithNothingQueuedPostsOneKeptBatch(): bool
+	public function b1NothingQueuedPostsAKeptBatchOnlyWhereReleased(): bool
 	{
 		if(function_exists('apcu_enabled') === false || apcu_enabled() === false)
 		{
@@ -2430,19 +2410,50 @@ class Sender extends Test
 		{
 			$spool->keep('["kept one"]');
 			$spool->keep('["kept two"]');
-			$spool->keep('["kept three"]');
 			$waiting = $this->makePostingSender([], $spool, waiting: true);
 			$waiting->flush();
 			$cli = $this->makePostingSender([], $spool);
 			$cli->flush();
+			$released = $this->makePostingSender([], $spool, released: true);
+			$released->flush();
 			$spool->backOff();
-			$held = $this->makePostingSender([], $spool, waiting: true);
-			$held->queueMessages(2);
+			$held = $this->makePostingSender([], $spool, released: true);
 			$held->flush();
-			$order = [(array)json_decode((string)$spool->take(), true), (array)json_decode((string)$spool->take(), true)];
 			
-			return $waiting->posted === [['kept one']] && $cli->posted === [['kept two']] && $held->posted === []
-				&& $order[0] === ['kept three'] && self::sentMessages([$order[1]]) === self::numbered(0, 1) && $spool->size() === 0;
+			return $waiting->bodies === [] && $cli->bodies === [] && $released->bodies === ['["kept one"]'] && $held->bodies === []
+				&& $spool->take() === '["kept two"]';
+		}
+		finally
+		{
+			$spool->clear();
+		}
+	}
+	
+	/**
+	 * RULE: an unknown outcome (a 500, a lost answer) is taken as delivered:
+	 * that batch is not kept, the flush posts nothing more, the rest is kept
+	 * and the posts back off. A batch codesafe certainly did not take is
+	 * kept. Falsify: post on after the unknown answer — every batch meets
+	 * the same slow codesafe; no backoff — every waiting client pays it.
+	 */
+	public function b11AnUnknownOutcomeStopsTheFlushAndBacksOff(): bool
+	{
+		if(function_exists('apcu_enabled') === false || apcu_enabled() === false)
+		{
+			throw new SkipException('APCu unavailable');
+		}
+		$spool = new CodesafeSpool(self::SPOOL);
+		$spool->clear();
+		try
+		{
+			$unknown = $this->makePostingSender([[500, true]], $spool);
+			$unknown->queueMessages(120);
+			$unknown->flush();
+			$backing = $spool->backingOff();
+			$kept = [(array)json_decode((string)$spool->take(), true), (array)json_decode((string)$spool->take(), true), $spool->take()];
+			
+			return count($unknown->bodies) === 1 && $backing
+				&& self::sentMessages([$kept[0], $kept[1]]) === self::numbered(50, 119) && $kept[2] === null;
 		}
 		finally
 		{
@@ -2453,7 +2464,8 @@ class Sender extends Test
 	/**
 	 * A sender that keeps every batch it posts, decoded and as sent, its transport
 	 * answering $answers in turn ([status, sent], 202 once they run out);
-	 * never released, as a CLI run is not, its spool $spool or none; with
+	 * released where $released says so (never, as a CLI run is not, by
+	 * default), its spool $spool or none; with
 	 * $otlp it posts to an OTLP collector; with $waiting its client waits for
 	 * the flush, as a web request's under mod_php does
 	 *
@@ -2465,6 +2477,7 @@ class Sender extends Test
 		?CodesafeSpool $spool = null,
 		bool $otlp = false,
 		bool $waiting = false,
+		bool $released = false,
 	): CodesafeSender
 	{
 		$config = new ArrayObject([
@@ -2476,7 +2489,7 @@ class Sender extends Test
 			'shield' => ['kill' => true],
 		] + ($otlp ? ['otlp_url' => 'https://collector.invalid/v1/logs'] : []));
 		
-		return container()->injectMissing(new class($config, $answers, $spool, $waiting) extends CodesafeSender
+		return container()->injectMissing(new class($config, $answers, $spool, $waiting, $released) extends CodesafeSender
 		{
 			/** @var list<array> every batch posted, decoded, in order */
 			public array $posted = [];
@@ -2491,6 +2504,7 @@ class Sender extends Test
 				protected array $answers,
 				protected ?CodesafeSpool $fixture,
 				protected bool $waiting,
+				protected bool $releasedClient,
 			)
 			{
 				parent::__construct($config);
@@ -2526,7 +2540,7 @@ class Sender extends Test
 			
 			protected function released(): bool
 			{
-				return false;
+				return $this->releasedClient;
 			}
 			
 			protected function waits(): bool

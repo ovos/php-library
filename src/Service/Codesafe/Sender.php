@@ -34,7 +34,6 @@ use function apcu_fetch;
 use function apcu_inc;
 use function apcu_store;
 use function array_chunk;
-use function array_is_list;
 use function array_replace;
 use function array_slice;
 use function array_values;
@@ -936,9 +935,10 @@ class Sender extends Service
 	 * are reported even when nothing was captured through the sender. Every
 	 * event goes, in batches of BATCH_MAX events and BATCH_BYTES at most,
 	 * POSTS_MAX of them posted (POSTS_WAITING while the client waits); the
-	 * rest wait in the spool, in parts it takes. The oldest kept batch goes
-	 * first where the client waits and on a request with nothing of its own
-	 * (takeKept()).
+	 * rest wait in the spool, in parts it takes. A kept batch is never merged
+	 * with the request's own events: it goes alone, as it was kept, after a
+	 * post of the request's own was taken, or on a request with nothing of
+	 * its own whose client the application released (carry()).
 	 */
 	public function flush(): void
 	{
@@ -1033,18 +1033,10 @@ class Sender extends Service
 			$posts = 0;
 			$waits = $this->waits();
 			$queued = $this->buildBatch();
-			// a batch kept earlier goes first: in the one post a waiting client pays for, and on a request with nothing of its own
-			$kept = $waits || $queued === [] ? $this->takeKept() : null;
-			$events = $kept === null ? null : json_decode($kept, true);
-			if(is_array($events) && array_is_list($events))
+			// nothing of its own: one kept batch alone, only where the application released the client
+			if($queued === [] && $this->released())
 			{
-				$queued = [...$events, ...$queued];
-			}
-			elseif($kept !== null)
-			{
-				// an OTLP body cannot take the request's events in: posted as it is, the one post a waiting client pays for
-				$this->send($kept);
-				$posts++;
+				$this->carry();
 			}
 			foreach(array_chunk($queued, self::BATCH_MAX) as $batch)
 			{
@@ -1060,7 +1052,15 @@ class Sender extends Service
 						
 						continue;
 					}
-					$this->send($json);
+					try
+					{
+						$this->send($json);
+					}
+					catch(Throwable)
+					{
+						// a post that threw may have gone out: unknown, never sent again, and the rest kept
+						$this->unknown();
+					}
 					$posts++;
 				}
 			}
@@ -1674,7 +1674,7 @@ class Sender extends Service
 		// response — never blocking, but a retry after the response is free
 		// (MG 2026-10-05): a codesafe restart's blip passes here, only a
 		// longer outage reaches the spool
-		if(self::retryable($status, $sent) && $this->released())
+		if(self::retryable($status, $sent) && $this->released() && $this->canPause())
 		{
 			$this->pause();
 			[$status, $sent] = $this->transmit($json);
@@ -1689,22 +1689,73 @@ class Sender extends Service
 			return;
 		}
 		
-		// codesafe answered: one kept batch rides along — at most one extra
-		// post per request until the spool is empty, and only once the client
-		// has its response: a client that waits pays for one post (takeKept())
-		if($status >= 200 && $status < 300 && $this->carried === false && $this->waits() === false)
+		// codesafe took it: one kept batch follows, alone, also where the client waits
+		if($status >= 200 && $status < 300)
 		{
-			$kept = $spool?->take();
-			if($kept !== null)
-			{
-				$this->carried = true;
-				[$status, $sent] = $this->transmit($kept);
-				if(self::retryable($status, $sent))
-				{
-					$spool->keep($kept);
-					$spool->backOff();
-				}
-			}
+			$this->carry();
+			
+			return;
+		}
+		// a 4xx is final; any other answer leaves it unknown whether codesafe stored the batch
+		if($status < 400 || $status >= 500)
+		{
+			$this->unknown();
+		}
+	}
+	
+	/**
+	 * The oldest kept batch posted alone, byte for byte as it was kept, once
+	 * a flush: after a post of the request's own was taken, so before the
+	 * flush keeps its own overflow, or on a released request with nothing of
+	 * its own. Nothing while the posts are held back or where nothing is kept
+	 */
+	protected function carry(): void
+	{
+		if($this->carried || $this->holding)
+		{
+			return;
+		}
+		$spool = $this->spool();
+		if($spool === null || $spool->size() === 0 || $spool->backingOff())
+		{
+			return;
+		}
+		$kept = $spool->take();
+		if($kept === null)
+		{
+			return;
+		}
+		$this->carried = true;
+		[$status, $sent] = $this->transmit($kept);
+		if(self::retryable($status, $sent))
+		{
+			$spool->keep($kept);
+			$spool->backOff();
+			
+			return;
+		}
+		if(($status < 200 || $status >= 300) && ($status < 400 || $status >= 500))
+		{
+			$this->unknown();
+		}
+	}
+	
+	/**
+	 * An outcome nobody can tell (a post that threw, a lost answer, a 5xx
+	 * but the "later" ones, a 3xx): taken as delivered, never sent again.
+	 * The flush posts nothing more and, where a spool exists, the posts back
+	 * off: a slow codesafe would cost every waiting client its timeout
+	 */
+	protected function unknown(): void
+	{
+		$this->holding = true;
+		try
+		{
+			$this->spool()?->backOff();
+		}
+		catch(Throwable)
+		{
+			// the spool is gone for this request: nothing backs off
 		}
 	}
 	
@@ -1731,30 +1782,16 @@ class Sender extends Service
 		return $this->released() === false && isset($this->app) && $this->app->isInterfaceCli() === false;
 	}
 	
-	/**
-	 * The oldest batch the spool keeps, taken for this flush's first post:
-	 * where the client waits its one post carries it ahead of the request's
-	 * own, so the spool drains where the response is never finished early,
-	 * and a request with nothing of its own drains one. Null while the posts
-	 * are held back, or where nothing is kept
-	 */
-	protected function takeKept(): ?string
-	{
-		$spool = $this->spool();
-		if($spool === null || $spool->size() === 0 || $spool->backingOff())
-		{
-			return null;
-		}
-		// no second kept batch rides along after this flush's first post
-		$this->carried = true;
-		
-		return $spool->take();
-	}
-	
 	/** the moment before the retry — RETRY_DELAY_MS; the seam a test skips */
 	protected function pause(): void
 	{
 		usleep(self::RETRY_DELAY_MS * 1000);
+	}
+	
+	/** whether pause() can wait: without usleep() there is no retry, and the batch is kept */
+	protected function canPause(): bool
+	{
+		return function_exists('usleep');
 	}
 	
 	/** this install's spool (Spool), null without APCu — the seam a test points at a fixture prefix */
