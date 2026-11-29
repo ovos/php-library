@@ -63,9 +63,13 @@ class Shield extends Test
 	{
 		foreach($this->paths as $path)
 		{
-			if(is_file($path))
+			// a failed pull leaves its time beside the store (`<file>.failed`): a rerun within Kernel::RETRY would pull nothing
+			foreach([$path, $path . '.failed'] as $file)
 			{
-				unlink($path);
+				if(is_file($file))
+				{
+					unlink($file);
+				}
 			}
 		}
 	}
@@ -231,6 +235,35 @@ class Shield extends Test
 			&& $subject->hits($minute) === []
 			&& $subject->hits($minute + 1) === ['so:5' => 1]
 			&& $off->hits($minute) === [];
+	}
+	
+	/**
+	 * RULE: a rule's spared requests leave as `sp:<id>`, the heartbeat's
+	 * twin as `sp:0` beside `se:0`; a row without `spared` (a kernel that
+	 * does not count it) sends no such field and raises no notice, and an
+	 * outcome HIT_FIELDS does not name (a newer kernel's) is dropped.
+	 * Falsify: leave `sp:` out of HIT_FIELDS — no site sends the count and
+	 * no rule earns its block by evidence.
+	 */
+	public function theSparedCountLeavesAsItsFieldAndAKernelWithoutItSendsNone(): bool
+	{
+		$counting = Subject::hitFields([
+			0 => ['observe' => 0, 'block' => 0, 'entry' => 7, 'match' => 0, 'authed' => 0, 'spared' => 7],
+			6 => ['observe' => 0, 'block' => 0, 'entry' => 5, 'match' => 1, 'authed' => 0, 'spared' => 3],
+			8 => ['observe' => 1, 'block' => 0, 'entry' => 2, 'match' => 0, 'authed' => 0, 'spared' => 0],
+		]);
+		ksort($counting);
+		$older = Subject::hitFields([
+			0 => ['observe' => 0, 'block' => 0, 'entry' => 7, 'match' => 0, 'authed' => 0],
+			6 => ['observe' => 0, 'block' => 0, 'entry' => 5, 'match' => 1, 'authed' => 0],
+		]);
+		ksort($older);
+		$newer = Subject::hitFields([6 => ['entry' => 5, 'spared' => 3, 'later' => 9]]);
+		
+		return $counting === ['se:0' => 7, 'se:6' => 5, 'se:8' => 2, 'sm:6' => 1, 'so:8' => 1, 'sp:0' => 7, 'sp:6' => 3]
+			&& $older === ['se:0' => 7, 'se:6' => 5, 'sm:6' => 1]
+			&& $newer === ['se:6' => 5, 'sp:6' => 3]
+			&& Subject::hitFields([]) === [];
 	}
 	
 	/**

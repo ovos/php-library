@@ -80,6 +80,29 @@ class Rollup extends Test
 	}
 	
 	/**
+	 * RULE: the hook's `sp:<id>` fields ride as the shield_spared section,
+	 * the heartbeat's twin `sp:0` with them, and land in no other section; a
+	 * hook without them (a kernel that does not count it) ships no
+	 * shield_spared. Falsify: drop the `sp:` branch — the count goes nowhere
+	 * and codesafe reads the site as one that does not count.
+	 */
+	public function theSparedCountRidesAsItsOwnSection(): bool
+	{
+		$fields = CodesafeRollup::withExtra(['requests' => 3],
+			static fn(int $minute): array => ['se:0' => 3, 'sp:0' => 3, 'se:203' => 9, 'sm:203' => 2, 'sp:203' => 4],
+			29833333);
+		$payload = CodesafeRollup::assemble(29833333, $fields);
+		$older = CodesafeRollup::assemble(29833333, CodesafeRollup::withExtra(['requests' => 3],
+			static fn(int $minute): array => ['se:0' => 3, 'se:203' => 9, 'sm:203' => 2],
+			29833333));
+		
+		return ($payload['shield_spared'] ?? null) === [0 => 3, 203 => 4]
+			&& $payload['shield_entry'] === [0 => 3, 203 => 9] && $payload['shield_match'] === [203 => 2]
+			&& $payload['status'] === [] && $payload['routes'] === [] && $payload['authed'] === [] && $payload['requests'] === 3
+			&& isset($older['shield_spared']) === false && $older['shield_entry'] === [0 => 3, 203 => 9];
+	}
+	
+	/**
 	 * Rollups are opt-in TWICE (here and on the console project) and need
 	 * the direct transport: an OTLP-only sender has no url/key and exports
 	 * console.rollup.requests through its collector instead.

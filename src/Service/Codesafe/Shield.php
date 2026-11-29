@@ -116,8 +116,13 @@ class Shield
 	/** the most a pull reads: the door caps a payload at 25 rules of 600 bytes — a megabyte is a wrong door */
 	public const int RESPONSE_LIMIT = 1_048_576;
 	
-	/** the rollup field prefix of each outcome the kernel store counts: the verdicts, then a vpatch's evidence (Kernel::tallied()) */
-	public const array HIT_FIELDS = ['so:' => 'observe', 'sb:' => 'block', 'se:' => 'entry', 'sm:' => 'match', 'sa:' => 'authed'];
+	/**
+	 * The rollup field prefix of each outcome the kernel store counts: the
+	 * verdicts, then a vpatch's evidence (Kernel::tallied()). Closed: an
+	 * outcome it does not name is not sent, and one the kernel does not count
+	 * sends nothing
+	 */
+	public const array HIT_FIELDS = ['so:' => 'observe', 'sb:' => 'block', 'se:' => 'entry', 'sm:' => 'match', 'sa:' => 'authed', 'sp:' => 'spared'];
 	
 	/**
 	 * The platform modules `codesafe.shield.platforms` may name, by the word
@@ -455,9 +460,10 @@ class Shield
 	/**
 	 * The rules' hits of one minute as rollup fields — `so:<id>` observed,
 	 * `sb:<id>` blocked, and a vpatch's evidence: `se:<id>` reached,
-	 * `sm:<id>` matched, `sa:<id>` matched signed in — taken from the kernel
-	 * store (APCu; once), for the Rollup's flush hook. Nothing while the
-	 * shield is not enabled
+	 * `sm:<id>` matched, `sa:<id>` matched signed in, `sp:<id>` let through
+	 * by its test with the fields it tests sent (`sp:0` beside `se:0` says
+	 * the kernel counts them) — taken from the kernel store (APCu; once), for
+	 * the Rollup's flush hook. Nothing while the shield is not enabled
 	 *
 	 * @return array<string, int>
 	 */
@@ -469,8 +475,24 @@ class Shield
 		{
 			return [];
 		}
+		
+		return self::hitFields($this->kernel()->store()->takeHits($minute));
+	}
+	
+	/**
+	 * The kernel store's taken hits ({rule id: {outcome: count}}) as rollup
+	 * fields by HIT_FIELDS: a zero, an outcome the row lacks and one the map
+	 * does not name send nothing
+	 *
+	 * @param array<int, array<string, int>> $hits
+	 * @return array<string, int>
+	 */
+	public static function hitFields(
+		array $hits,
+	): array
+	{
 		$fields = [];
-		foreach($this->kernel()->store()->takeHits($minute) as $id => $counts)
+		foreach($hits as $id => $counts)
 		{
 			foreach(self::HIT_FIELDS as $prefix => $outcome)
 			{

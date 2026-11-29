@@ -203,7 +203,7 @@ class Rollup
 	/**
 	 * The Shield's per-minute hook (docs: ovos/codesafe wave8-shield-build.md,
 	 * S1 part d): fn(int $minute): array<string, int> — `so:<rule>` / `sb:<rule>`
-	 * fields, and a vpatch's evidence `se:` / `sm:` / `sa:`, the flush merges
+	 * fields, and a vpatch's evidence `se:` / `sm:` / `sa:` / `sp:`, the flush merges
 	 * into the minute's counters before the fragment is assembled. Null =
 	 * none; the Sender passes the Shield adapter's
 	 */
@@ -639,6 +639,11 @@ class Rollup
 			elseif(substr($field, 0, 3) === 'sa:')
 			{
 				$payload['shield_authed'][substr($field, 3)] = $count;
+			}
+			// the requests its test let through with the fields it tests sent; `sp:0` beside `se:0` says the kernel counts them
+			elseif(substr($field, 0, 3) === 'sp:')
+			{
+				$payload['shield_spared'][substr($field, 3)] = $count;
 			}
 		}
 		
