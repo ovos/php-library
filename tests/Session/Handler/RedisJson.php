@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Tests\Session\Handler;
 
 use Ovos\ArrayObject;
+use Ovos\Cache\Redis\Functions;
 use Ovos\Connection\Redis as Connection;
 use Ovos\Container\Inject;
 use Ovos\Session\Handler\RedisJson as Handler;
@@ -12,6 +13,7 @@ use Ovos\Test;
 use Ovos\Test\Internal;
 use Ovos\Test\Parallel;
 use Ovos\Url;
+use Closure;
 use DateTime;
 use Override;
 use stdClass;
@@ -21,10 +23,13 @@ use Throwable;
 
 use function bin2hex;
 use function count;
+use function implode;
 use function is_int;
 use function microtime;
+use function preg_match;
 use function random_bytes;
 use function sprintf;
+use function substr;
 use function time;
 use function usleep;
 
@@ -52,6 +57,14 @@ class RedisJson extends Test
 	 * @var Handler[]
 	 */
 	protected array $sessions = [];
+	
+	/**
+	 * The prefix and the first id of each of $sessions, by the same index -
+	 * a renamed session's old id carries a retired mark too
+	 *
+	 * @var array<int, array{0: string, 1: string}>
+	 */
+	protected array $opened = [];
 	
 	public function __construct()
 	{
@@ -124,17 +137,145 @@ class RedisJson extends Test
 		?string $prefix = null,
 	): Handler
 	{
+		return $this->bind(bin2hex(random_bytes(16)), $prefix);
+	}
+	
+	/**
+	 * A handler bound to the given id, cleaned up by finalize() - bound to
+	 * an id in use, it stands for a request that was already running
+	 */
+	protected function bind(
+		string $sessionId,
+		?string $prefix = null,
+	): Handler
+	{
+		$prefix ??= self::PREFIX;
+		
 		$session = new Handler(
 			$this->connection,
 			$this->queueConnection,
-			$prefix ?? self::PREFIX,
+			$prefix,
 			$this->handlerConfig(),
 		);
-		$session->open(bin2hex(random_bytes(16)));
+		$session->open($sessionId);
 		
 		$this->sessions[] = $session;
+		$this->opened[] = [$prefix, $sessionId];
 		
 		return $session;
+	}
+	
+	/**
+	 * The retired mark of an id, after the documented key layout
+	 */
+	protected function markKey(
+		string $sessionId,
+		string $prefix = self::PREFIX,
+	): string
+	{
+		return $prefix . ':' . $sessionId . ':retired';
+	}
+	
+	/**
+	 * Waits until a client process raised its flag (it holds its lock)
+	 */
+	protected function waitForFlag(
+		Handler $session,
+	): bool
+	{
+		$flagKey = self::PREFIX . ':flag:' . $session->getSessionId();
+		$client = $this->connection->getClient();
+		
+		for($attempt = 0; $attempt < 200; $attempt++)
+		{
+			if((int)$client->exists($flagKey) === 1)
+			{
+				return true;
+			}
+			usleep(50000);
+		}
+		
+		return false;
+	}
+	
+	/**
+	 * Waits until a request listens on the release channel of a value
+	 * lock - a write refused by that lock is then waiting for it
+	 */
+	protected function waitForWaiter(
+		Handler $session,
+		array $path,
+	): bool
+	{
+		$channel = self::PREFIX . ':' . $session->getSessionId()
+			. ':' . implode('.', $path) . ':channel';
+		$client = $this->connection->getClient();
+		
+		for($attempt = 0; $attempt < 300; $attempt++)
+		{
+			// [channel, subscriber count]
+			$subscribers = $client->rawCommand('PUBSUB', 'NUMSUB', $channel);
+			if((int)($subscribers[1] ?? 0) > 0)
+			{
+				return true;
+			}
+			usleep(10000);
+		}
+		
+		return false;
+	}
+	
+	/**
+	 * Whether a lock key on the path exists right now (the root lock for
+	 * the [] path), after the documented key layout
+	 */
+	protected function isLocked(
+		Handler $session,
+		array $path,
+	): bool
+	{
+		$lockKey = self::PREFIX . ':' . $session->getSessionId()
+			. ($path === [] ? '' : ':' . implode('.', $path)) . ':lock';
+		
+		return (int)$this->connection->getClient()->exists($lockKey) === 1;
+	}
+	
+	/**
+	 * Whether a client process is about to release its lock: it raises
+	 * this key right before the write that releases it
+	 */
+	protected function isReleasing(
+		Handler $session,
+	): bool
+	{
+		return (int)$this->connection->getClient()
+			->exists($this->clientKey('releasing', $session)) === 1;
+	}
+	
+	/**
+	 * A key a client process raises for the test, by name and session id
+	 * (tests/Session/Handler/RedisJson/Client.file.php builds the same)
+	 */
+	protected function clientKey(
+		string $name,
+		Handler $session,
+	): string
+	{
+		return self::PREFIX . ':' . $name . ':' . $session->getSessionId();
+	}
+	
+	/**
+	 * Deletes the keys a client process raised for a session
+	 */
+	protected function clearClientKeys(
+		Handler $session,
+	): void
+	{
+		$this->connection->getClient()->del(
+			$this->clientKey('flag', $session),
+			$this->clientKey('releasing', $session),
+			$this->clientKey('reported', $session),
+		);
 	}
 	
 	public function roundTrip(): bool
@@ -230,6 +371,52 @@ class RedisJson extends Test
 		return $had === true
 			&& $session->has(['a', 'b']) === false
 			&& $session->has(['a']) === true;
+	}
+	
+	/**
+	 * remove() takes a path, a namespace, the root or a missing path, and
+	 * never creates the document it removes from
+	 */
+	public function removeNeverCreatesTheDocument(): bool
+	{
+		$session = $this->session();
+		$session->set(['a', 'b'], 1);
+		$session->set(['ns'], ['x' => 1, 'y' => 2]);
+		
+		$session->remove(['a', 'b']);
+		$session->remove(['ns']);
+		$session->remove(['missing', 'path']);
+		$kept = $session->get(['a']) === []
+			&& $session->has(['ns']) === false
+			&& $session->exists() === true;
+		
+		$session->remove([]);
+		$rootRemoved = $session->exists() === false;
+		
+		$unwritten = $this->session();
+		$unwritten->remove(['x']);
+		$pathOnNothing = $unwritten->exists() === false;
+		$unwritten->remove([]);
+		
+		return $kept === true
+			&& $rootRemoved === true
+			&& $pathOnNothing === true
+			&& $unwritten->exists() === false;
+	}
+	
+	public function removeOfAValueLockedByThisRequestReleasesTheLock(): bool
+	{
+		$session = $this->session();
+		$session->set(['v'], 'old');
+		$session->getLocked(['v']);
+		
+		$session->remove(['v']);
+		
+		$lockKey = self::PREFIX . ':'
+			. $session->getSessionId() . ':v:lock';
+		
+		return $session->has(['v']) === false
+			&& (int)$this->connection->getClient()->exists($lockKey) === 0;
 	}
 	
 	public function documentIsCreatedLazily(): bool
@@ -330,6 +517,823 @@ class RedisJson extends Test
 		$session->destroy();
 		
 		return $session->exists() === false;
+	}
+	
+	/**
+	 * A request that was already running when another one logged out
+	 * must not bring the destroyed id back with its next write
+	 */
+	public function aWriteAfterDestroyIsDropped(): bool
+	{
+		$session = $this->session();
+		$session->set(['a'], 1);
+		$other = $this->bind((string)$session->getSessionId());
+		
+		$session->destroy();
+		$other->set(['b'], 2);
+		
+		return $other->exists() === false;
+	}
+	
+	public function everyWriteAfterDestroyIsDropped(): bool
+	{
+		$session = $this->session();
+		$session->set(['a'], 1);
+		$other = $this->bind((string)$session->getSessionId());
+		
+		$session->destroy();
+		
+		$other->increment(['counter']);
+		$afterIncrement = $other->exists();
+		$other->append(['log'], 'entry');
+		$afterAppend = $other->exists();
+		$other->update(['v'], static fn(mixed $value): int => 7);
+		$afterUpdate = $other->exists();
+		
+		// a removal from a destroyed id finds nothing to remove either way:
+		// a document that still carries a value next to its mark shows that
+		// remove() is refused by the mark
+		$marked = $this->session();
+		$marked->set(['a'], 1);
+		$markedId = (string)$marked->getSessionId();
+		$this->connection->getClient()
+			->set($this->markKey($markedId), '1', ['EX' => 60]);
+		$late = $this->bind($markedId);
+		$late->remove(['a']);
+		
+		return $afterIncrement === false
+			&& $afterAppend === false
+			&& $afterUpdate === false
+			&& $other->exists() === false
+			&& $marked->get(['a']) === 1;
+	}
+	
+	/**
+	 * A late write to the old id after an id regeneration is dropped,
+	 * and the moved document does not receive it either
+	 */
+	public function aWriteToTheOldIdAfterRenameIsDropped(): bool
+	{
+		$session = $this->session();
+		$session->set(['a'], 1);
+		$other = $this->bind((string)$session->getSessionId());
+		
+		$session->rename(bin2hex(random_bytes(16)));
+		$other->set(['b'], 2);
+		
+		return $other->exists() === false
+			&& $session->get(['b']) === null
+			&& $session->get(['a']) === 1;
+	}
+	
+	/**
+	 * The old id is retired even when there was no document to move
+	 */
+	public function aWriteToTheOldIdOfAnUnwrittenSessionAfterRenameIsDropped(): bool
+	{
+		$session = $this->session();
+		$other = $this->bind((string)$session->getSessionId());
+		
+		$renamed = $session->rename(bin2hex(random_bytes(16)));
+		$other->set(['b'], 2);
+		
+		return $renamed === false
+			&& $other->exists() === false
+			&& $session->exists() === false;
+	}
+	
+	public function renameThatKeepsTheOldDocumentDoesNotRetireTheOldId(): bool
+	{
+		$session = $this->session();
+		$session->set(['a'], 1);
+		$oldSessionId = (string)$session->getSessionId();
+		$other = $this->bind($oldSessionId);
+		
+		$session->rename(bin2hex(random_bytes(16)), false);
+		$other->set(['b'], 2);
+		
+		return $other->get(['b']) === 2
+			&& $session->get(['b']) === null
+			&& (int)$this->connection->getClient()
+				->exists($this->markKey($oldSessionId)) === 0;
+	}
+	
+	/**
+	 * The request that destroyed or renamed goes on under its new id - the
+	 * service opens a fresh id after destroy()
+	 */
+	public function theRequestThatRetiredAnIdWritesUnderItsNewOne(): bool
+	{
+		$destroyed = $this->session();
+		$destroyed->set(['a'], 1);
+		$destroyed->destroy();
+		$destroyed->open(bin2hex(random_bytes(16)));
+		$destroyed->set(['b'], 2);
+		
+		$renamed = $this->session();
+		$renamed->set(['a'], 1);
+		$renamed->rename(bin2hex(random_bytes(16)));
+		$renamed->set(['b'], 2);
+		
+		return $destroyed->get(['a']) === null
+			&& $destroyed->get(['b']) === 2
+			&& $renamed->get(['a']) === 1
+			&& $renamed->get(['b']) === 2;
+	}
+	
+	/**
+	 * A dropped write answers like a write to nothing: increment() and
+	 * append() return null, update() returns the updater's value without
+	 * storing it, and releases its lock
+	 */
+	public function aDroppedWriteReturnsNothing(): bool
+	{
+		$session = $this->session();
+		$session->set(['a'], 1);
+		$other = $this->bind((string)$session->getSessionId());
+		
+		$session->destroy();
+		
+		$incremented = $other->increment(['counter']);
+		$appended = $other->append(['log'], 'entry');
+		$updated = $other->update(['v'], static fn(mixed $value): int => 7);
+		
+		$lockKey = self::PREFIX . ':'
+			. $other->getSessionId() . ':v:lock';
+		
+		return $incremented === null
+			&& $appended === null
+			&& $updated === 7
+			&& $other->get(['v']) === null
+			&& (int)$this->connection->getClient()->exists($lockKey) === 0;
+	}
+	
+	/**
+	 * destroy() and rename() leave a mark that expires by itself; once it
+	 * is gone, the id takes a first write like any unused id
+	 */
+	public function theRetiredMarkExpiresByItself(): bool
+	{
+		$client = $this->connection->getClient();
+		
+		$destroyed = $this->session();
+		$destroyed->set(['a'], 1);
+		$destroyedId = (string)$destroyed->getSessionId();
+		$destroyed->destroy();
+		$destroyedTtl = (int)$client->pttl($this->markKey($destroyedId));
+		
+		$renamed = $this->session();
+		$renamed->set(['a'], 1);
+		$renamedId = (string)$renamed->getSessionId();
+		$renamed->rename(bin2hex(random_bytes(16)));
+		$renamedTtl = (int)$client->pttl($this->markKey($renamedId));
+		
+		// the mark gone, as after its lifetime
+		$client->del($this->markKey($destroyedId));
+		$late = $this->bind($destroyedId);
+		$late->set(['b'], 2);
+		
+		return $destroyedTtl > 0
+			&& $renamedTtl > 0
+			&& $destroyedTtl > (Handler::RETIRED_SECONDS - 10) * 1000
+			&& $destroyedTtl <= Handler::RETIRED_SECONDS * 1000
+			&& $renamedTtl > (Handler::RETIRED_SECONDS - 10) * 1000
+			&& $renamedTtl <= Handler::RETIRED_SECONDS * 1000
+			&& $late->get(['b']) === 2;
+	}
+	
+	public function readsOfARetiredIdFindNothing(): bool
+	{
+		$session = $this->session();
+		$session->set(['a'], 1);
+		$other = $this->bind((string)$session->getSessionId());
+		
+		$session->destroy();
+		
+		return $other->get(['a']) === null
+			&& $other->has(['a']) === false
+			&& $other->getMany([['a'], ['b']]) === ['a' => null, 'b' => null]
+			&& $other->peek(['a']) instanceof Node
+			&& $other->all() === []
+			&& $other->exists() === false;
+	}
+	
+	/**
+	 * session_rename called with two keys moves the document and sets
+	 * no mark
+	 */
+	public function renameStillTakesTwoKeys(): bool
+	{
+		$session = $this->session();
+		$session->set(['a'], 1);
+		$oldSessionId = (string)$session->getSessionId();
+		$newSessionId = bin2hex(random_bytes(16));
+		
+		$functions = new Functions(
+			Handler::LIBRARIES,
+			$this->connection,
+			self::PREFIX,
+		);
+		$renamed = $functions->call('session_rename', [
+			self::PREFIX . ':' . $oldSessionId,
+			self::PREFIX . ':' . $newSessionId,
+		], [60000]);
+		
+		$moved = $this->bind($newSessionId);
+		$client = $this->connection->getClient();
+		
+		return (int)$renamed === 1
+			&& (int)$client->exists(self::PREFIX . ':' . $oldSessionId) === 0
+			&& $moved->get(['a']) === 1
+			&& (int)$client->exists($this->markKey($oldSessionId)) === 0;
+	}
+	
+	/**
+	 * session_rename on an id whose mark already exists answers -1 and
+	 * does nothing: no move, no new document, the mark keeps its lifetime
+	 */
+	public function renameOfAnIdThatIsAlreadyRetiredDoesNothing(): bool
+	{
+		$session = $this->session();
+		$session->set(['a'], 1);
+		$oldSessionId = (string)$session->getSessionId();
+		$newSessionId = bin2hex(random_bytes(16));
+		$client = $this->connection->getClient();
+		
+		// a mark with a lifetime the function would not give it
+		$client->set($this->markKey($oldSessionId), '1', ['PX' => 100000]);
+		
+		$functions = new Functions(
+			Handler::LIBRARIES,
+			$this->connection,
+			self::PREFIX,
+		);
+		$renamed = $functions->call('session_rename', [
+			self::PREFIX . ':' . $oldSessionId,
+			self::PREFIX . ':' . $newSessionId,
+			$this->markKey($oldSessionId),
+		], [60000, Handler::RETIRED_SECONDS * 1000]);
+		
+		$markTtl = (int)$client->pttl($this->markKey($oldSessionId));
+		$newExists = (int)$client->exists(self::PREFIX . ':' . $newSessionId);
+		$client->del(self::PREFIX . ':' . $newSessionId);
+		
+		return (int)$renamed === -1
+			&& $session->get(['a']) === 1
+			&& $newExists === 0
+			&& $markTtl > 0
+			&& $markTtl <= 100000;
+	}
+	
+	/**
+	 * A request on an id that another request destroyed or renamed cannot
+	 * take a new id: rename() answers false, the handler keeps the old id,
+	 * no document and no activity entry appear under the new one, and its
+	 * writes are still dropped; keeping the old document changes nothing
+	 */
+	public function aRequestOnAnEndedIdCannotTakeANewId(): bool
+	{
+		$client = $this->connection->getClient();
+		$activityKey = self::PREFIX . ':' . Handler::TYPE_ACTIVITY;
+		
+		$destroyed = $this->session();
+		$destroyed->set(['a'], 1);
+		$destroyedId = (string)$destroyed->getSessionId();
+		$afterDestroy = $this->bind($destroyedId);
+		$destroyed->destroy();
+		
+		$newAfterDestroy = bin2hex(random_bytes(16));
+		$renamedAfterDestroy = $afterDestroy->rename($newAfterDestroy);
+		$afterDestroy->set(['b'], 2);
+		
+		$renamed = $this->session();
+		$renamed->set(['a'], 1);
+		$renamedId = (string)$renamed->getSessionId();
+		$afterRename = $this->bind($renamedId);
+		$keeping = $this->bind($renamedId);
+		$renamed->rename(bin2hex(random_bytes(16)));
+		
+		$newAfterRename = bin2hex(random_bytes(16));
+		$renamedAfterRename = $afterRename->rename($newAfterRename);
+		$newKeeping = bin2hex(random_bytes(16));
+		$renamedKeeping = $keeping->rename($newKeeping, false);
+		
+		$created = (int)$client->exists(
+			self::PREFIX . ':' . $newAfterDestroy,
+			self::PREFIX . ':' . $newAfterRename,
+			self::PREFIX . ':' . $newKeeping,
+		);
+		$active = $client->zScore($activityKey, $newAfterDestroy) !== false
+			|| $client->zScore($activityKey, $newAfterRename) !== false
+			|| $client->zScore($activityKey, $newKeeping) !== false;
+		
+		return $renamedAfterDestroy === false
+			&& $afterDestroy->getSessionId() === $destroyedId
+			&& $afterDestroy->exists() === false
+			&& $renamedAfterRename === false
+			&& $afterRename->getSessionId() === $renamedId
+			&& $renamedKeeping === false
+			&& $keeping->getSessionId() === $renamedId
+			&& $created === 0
+			&& $active === false
+			&& $renamed->get(['a']) === 1;
+	}
+	
+	/**
+	 * The handler remembers a refusal by the retired mark that this request
+	 * met - a dropped write or a refused rename; reads do not check the
+	 * mark, so a request that only read reports nothing
+	 */
+	public function theHandlerRemembersARefusalByTheMark(): bool
+	{
+		$session = $this->session();
+		$session->set(['a'], 1);
+		$sessionId = (string)$session->getSessionId();
+		$reader = $this->bind($sessionId);
+		$writer = $this->bind($sessionId);
+		$renamer = $this->bind($sessionId);
+		
+		$live = $session->isRetired();
+		$session->destroy();
+		
+		$reader->get(['a']);
+		$reader->has(['a']);
+		$reader->getMany([['a'], ['b']]);
+		$reader->peek(['a']);
+		$writer->set(['b'], 2);
+		$renamer->rename(bin2hex(random_bytes(16)));
+		
+		return $live === false
+			&& $reader->isRetired() === false
+			&& $writer->isRetired() === true
+			&& $renamer->isRetired() === true;
+	}
+	
+	/**
+	 * A write held back by another request's value lock lands after the
+	 * wait, and that refusal is not one by the retired mark
+	 */
+	public function aWriteThatWaitedForALockIsNoRefusalByTheMark(): bool
+	{
+		$session = $this->session();
+		$session->set(['v'], 'old');
+		
+		// a lock of another request, gone after 300ms
+		$this->connection->getClient()->set(self::PREFIX . ':'
+			. $session->getSessionId() . ':v:lock', 'foreign', ['PX' => 300]);
+		
+		$start = microtime(true);
+		$session->set(['v'], 'new');
+		$elapsed = microtime(true) - $start;
+		
+		return $elapsed >= 0.2
+			&& $session->get(['v']) === 'new'
+			&& $session->isRetired() === false;
+	}
+	
+	/**
+	 * A write to an ended id is dropped at once, also while a third request
+	 * holds a lock on the value or on the whole session: the mark is checked
+	 * first and is never waited for
+	 */
+	public function aWriteToAnEndedIdIsDroppedWithoutWaitingForALock(): bool
+	{
+		$client = $this->connection->getClient();
+		
+		foreach([['v'], []] as $lockedPath)
+		{
+			$session = $this->session();
+			$session->set(['v'], 'old');
+			$late = $this->bind((string)$session->getSessionId());
+			$session->destroy();
+			
+			// held longer than the write may take
+			$lockKey = self::PREFIX . ':' . $late->getSessionId()
+				. ($lockedPath === [] ? '' : ':' . implode('.', $lockedPath)) . ':lock';
+			$client->set($lockKey, 'foreign', ['PX' => 1500]);
+			
+			$start = microtime(true);
+			$late->set(['v'], 'late');
+			$elapsed = microtime(true) - $start;
+			
+			$held = $this->isLocked($late, $lockedPath);
+			$client->del($lockKey);
+			
+			if($elapsed >= 0.5
+				|| $held === false
+				|| $late->isRetired() === false
+				|| $late->exists() === true)
+			{
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	/**
+	 * destroy() and a fresh id give a request on an ended id a new start:
+	 * its writes land again and it no longer reports the refusal
+	 */
+	public function destroyGivesARequestOnAnEndedIdAFreshStart(): bool
+	{
+		$session = $this->session();
+		$session->set(['a'], 1);
+		$other = $this->bind((string)$session->getSessionId());
+		
+		$session->destroy();
+		$other->set(['b'], 2);
+		$refused = $other->isRetired();
+		
+		$other->destroy();
+		$other->open(bin2hex(random_bytes(16)));
+		$other->set(['c'], 3);
+		
+		return $refused === true
+			&& $other->isRetired() === false
+			&& $other->get(['c']) === 3
+			&& $other->get(['b']) === null
+			&& $other->get(['a']) === null;
+	}
+	
+	/**
+	 * Once the mark has expired, a rename of the old id lands and the
+	 * handler, now on a fresh id, no longer reports the refusal it met
+	 */
+	public function aRenameThatLandsClearsTheRefusal(): bool
+	{
+		$session = $this->session();
+		$session->set(['a'], 1);
+		$sessionId = (string)$session->getSessionId();
+		$other = $this->bind($sessionId);
+		
+		$session->destroy();
+		$other->set(['b'], 2);
+		$refused = $other->isRetired();
+		
+		// the mark gone, as after its lifetime
+		$this->connection->getClient()->del($this->markKey($sessionId));
+		$newSessionId = bin2hex(random_bytes(16));
+		$other->rename($newSessionId);
+		$other->set(['c'], 3);
+		
+		return $refused === true
+			&& $other->getSessionId() === $newSessionId
+			&& $other->isRetired() === false
+			&& $other->get(['c']) === 3;
+	}
+	
+	/**
+	 * A regeneration marks the old id with the new one, also when there was
+	 * no document to move: the new id may be written right after
+	 */
+	public function aRegenerationMarksTheOldIdWithTheNewOne(): bool
+	{
+		$client = $this->connection->getClient();
+		
+		$written = $this->session();
+		$written->set(['a'], 1);
+		$writtenId = (string)$written->getSessionId();
+		$writtenNewId = bin2hex(random_bytes(16));
+		$written->rename($writtenNewId);
+		
+		$unwritten = $this->session();
+		$unwrittenId = (string)$unwritten->getSessionId();
+		$unwrittenNewId = bin2hex(random_bytes(16));
+		$unwritten->rename($unwrittenNewId);
+		
+		return $client->get($this->markKey($writtenId)) === $writtenNewId
+			&& $client->get($this->markKey($unwrittenId)) === $unwrittenNewId;
+	}
+	
+	/**
+	 * A logout from a request still on the old id, after another request
+	 * moved the session to a new id, ends the new id too: its document and
+	 * activity entry are gone, its mark refuses writes and renames, and the
+	 * old id's mark still names it
+	 */
+	public function aLogoutThatLostToARegenerationEndsTheNewIdToo(): bool
+	{
+		$client = $this->connection->getClient();
+		$activityKey = self::PREFIX . ':' . Handler::TYPE_ACTIVITY;
+		
+		$session = $this->session();
+		$session->set(['a'], 1);
+		$oldSessionId = (string)$session->getSessionId();
+		$late = $this->bind($oldSessionId);
+		$newSessionId = bin2hex(random_bytes(16));
+		$session->rename($newSessionId);
+		
+		$late->destroy();
+		
+		$gone = (int)$client->exists(self::PREFIX . ':' . $newSessionId) === 0;
+		$marked = (int)$client->exists($this->markKey($newSessionId)) === 1;
+		$inactive = $client->zScore($activityKey, $newSessionId) === false;
+		$pointer = $client->get($this->markKey($oldSessionId));
+		
+		// a third request on the new id, then the request that moved the session
+		$third = $this->bind($newSessionId);
+		$third->set(['b'], 2);
+		$renamedAgain = $session->rename(bin2hex(random_bytes(16)));
+		
+		return $gone === true
+			&& $marked === true
+			&& $inactive === true
+			&& $pointer === $newSessionId
+			&& $third->exists() === false
+			&& $third->isRetired() === true
+			&& $renamedAgain === false
+			&& $session->getSessionId() === $newSessionId;
+	}
+	
+	/**
+	 * Two regenerations, then a logout from a request still on the first id:
+	 * every id the session was moved through is ended, the last one included
+	 */
+	public function aLogoutEndsEveryIdTheSessionWasMovedThrough(): bool
+	{
+		$client = $this->connection->getClient();
+		
+		$session = $this->session();
+		$session->set(['a'], 1);
+		$late = $this->bind((string)$session->getSessionId());
+		$secondId = bin2hex(random_bytes(16));
+		$thirdId = bin2hex(random_bytes(16));
+		$session->rename($secondId);
+		$session->rename($thirdId);
+		
+		$late->destroy();
+		$session->set(['b'], 2);
+		
+		return (int)$client->exists(self::PREFIX . ':' . $thirdId) === 0
+			&& (int)$client->exists($this->markKey($secondId)) === 1
+			&& (int)$client->exists($this->markKey($thirdId)) === 1
+			&& $session->exists() === false
+			&& $session->isRetired() === true;
+	}
+	
+	/**
+	 * Another request moves the session on while a logout goes from id to
+	 * id: each step reads and sets one mark in one atomic call, so a move
+	 * either lands before the step that reads it or is refused after it
+	 */
+	public function aRegenerationDuringALogoutIsFollowed(): bool
+	{
+		$client = $this->connection->getClient();
+		
+		$session = $this->session();
+		$session->set(['a'], 1);
+		$firstId = (string)$session->getSessionId();
+		$secondId = bin2hex(random_bytes(16));
+		$thirdId = bin2hex(random_bytes(16));
+		$session->rename($secondId);
+		
+		// a request still on the first id that pauses after its first step
+		$late = new class(
+			$this->connection,
+			$this->queueConnection,
+			self::PREFIX,
+			$this->handlerConfig(),
+		) extends Handler
+		{
+			public ?Closure $afterFirstStep = null;
+			
+			#[Override]
+			protected function retire(
+				string $sessionId,
+			): ?string
+			{
+				$movedTo = parent::retire($sessionId);
+				
+				$hook = $this->afterFirstStep;
+				$this->afterFirstStep = null;
+				if($hook !== null)
+				{
+					$hook();
+				}
+				
+				return $movedTo;
+			}
+		};
+		$late->open($firstId);
+		$this->sessions[] = $late;
+		$this->opened[] = [self::PREFIX, $firstId];
+		
+		// the first id is ended by then, the second not yet
+		$movedOn = null;
+		$late->afterFirstStep = static function() use ($session, $thirdId, &$movedOn): void
+		{
+			$movedOn = $session->rename($thirdId);
+		};
+		$late->destroy();
+		
+		return $movedOn === true
+			&& (int)$client->exists(self::PREFIX . ':' . $thirdId) === 0
+			&& (int)$client->exists($this->markKey($secondId)) === 1
+			&& (int)$client->exists($this->markKey($thirdId)) === 1;
+	}
+	
+	/**
+	 * destroy() marks with a value that is no session id, so a second
+	 * logout on that id follows nothing: a document stored under that value
+	 * stays
+	 */
+	public function aLogoutOfAnEndedIdFollowsNothing(): bool
+	{
+		$session = $this->session();
+		$session->set(['a'], 1);
+		$sessionId = (string)$session->getSessionId();
+		$late = $this->bind($sessionId);
+		$session->destroy();
+		
+		$value = (string)$this->connection->getClient()
+			->get($this->markKey($sessionId));
+		$planted = $this->bind($value);
+		$planted->set(['p'], 1);
+		
+		$late->destroy();
+		
+		return $value !== ''
+			&& preg_match(Handler::SESSION_ID_PATTERN, $value) === 0
+			&& $planted->get(['p']) === 1;
+	}
+	
+	/**
+	 * A mark whose value is no session id is not followed: no key is built
+	 * from it, so a document stored under that name stays
+	 */
+	public function aMarkThatHoldsNoSessionIdIsNotFollowed(): bool
+	{
+		$client = $this->connection->getClient();
+		$id = bin2hex(random_bytes(16));
+		$values = [
+			substr($id, 1),
+			$id . 'a',
+			'g' . substr($id, 1),
+			$id . "\n",
+			'{' . substr($id, 2) . '}',
+		];
+		
+		foreach($values as $value)
+		{
+			$session = $this->session();
+			$session->set(['a'], 1);
+			$client->set($this->markKey((string)$session->getSessionId()),
+				$value, ['EX' => 60]);
+			$plantedKey = self::PREFIX . ':' . $value;
+			$client->rawCommand('JSON.SET', $plantedKey, '$', '{"p":1}');
+			
+			$session->destroy();
+			
+			$kept = (int)$client->exists($plantedKey) === 1;
+			$client->del($plantedKey);
+			if($kept === false)
+			{
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	/**
+	 * destroy() ends its own id and at most SUCCESSOR_STEPS ids after it:
+	 * the last id inside the limit is ended, the first one beyond it stays
+	 */
+	public function aLogoutFollowsAtMostTheStepLimit(): bool
+	{
+		$client = $this->connection->getClient();
+		
+		// one id more than a logout may reach, each with a document
+		$sessions = [];
+		for($step = 0; $step <= Handler::SUCCESSOR_STEPS + 1; $step++)
+		{
+			$sessions[$step] = $this->session();
+			$sessions[$step]->set(['a'], $step);
+		}
+		
+		// each mark names the next id, as a chain of regenerations leaves them
+		for($step = 0; $step <= Handler::SUCCESSOR_STEPS; $step++)
+		{
+			$client->set($this->markKey((string)$sessions[$step]->getSessionId()),
+				(string)$sessions[$step + 1]->getSessionId(), ['EX' => 60]);
+		}
+		
+		$sessions[0]->destroy();
+		
+		$lastReached = (string)$sessions[Handler::SUCCESSOR_STEPS]->getSessionId();
+		$beyond = (string)$sessions[Handler::SUCCESSOR_STEPS + 1]->getSessionId();
+		
+		return (int)$client->exists(self::PREFIX . ':' . $lastReached) === 0
+			&& (int)$client->exists($this->markKey($lastReached)) === 1
+			&& (int)$client->exists(self::PREFIX . ':' . $beyond) === 1
+			&& (int)$client->exists($this->markKey($beyond)) === 0;
+	}
+	
+	/**
+	 * A caller that passes the mark without the new id: the move works and
+	 * the mark names no successor
+	 */
+	public function renameWithTheMarkButWithoutTheNewIdNamesNoSuccessor(): bool
+	{
+		$session = $this->session();
+		$session->set(['a'], 1);
+		$oldSessionId = (string)$session->getSessionId();
+		$newSessionId = bin2hex(random_bytes(16));
+		
+		$functions = new Functions(
+			Handler::LIBRARIES,
+			$this->connection,
+			self::PREFIX,
+		);
+		$renamed = $functions->call('session_rename', [
+			self::PREFIX . ':' . $oldSessionId,
+			self::PREFIX . ':' . $newSessionId,
+			$this->markKey($oldSessionId),
+		], [60000, Handler::RETIRED_SECONDS * 1000]);
+		
+		$moved = $this->bind($newSessionId);
+		
+		return (int)$renamed === 1
+			&& $moved->get(['a']) === 1
+			&& $this->connection->getClient()
+				->get($this->markKey($oldSessionId)) === Handler::RETIRED_NO_SUCCESSOR;
+	}
+	
+	/**
+	 * A regeneration that keeps the old document still switches a session
+	 * that was never written to the new id, and marks nothing
+	 */
+	public function aRegenerationThatKeepsTheOldIdSwitchesAnUnwrittenSession(): bool
+	{
+		$client = $this->connection->getClient();
+		
+		$session = $this->session();
+		$oldSessionId = (string)$session->getSessionId();
+		$newSessionId = bin2hex(random_bytes(16));
+		
+		$renamed = $session->rename($newSessionId, false);
+		
+		return $renamed === false
+			&& $session->getSessionId() === $newSessionId
+			&& $session->isRetired() === false
+			&& (int)$client->exists(self::PREFIX . ':' . $newSessionId) === 0
+			&& (int)$client->exists($this->markKey($oldSessionId)) === 0;
+	}
+	
+	/**
+	 * session_copy checks the mark and copies in one atomic step: -1 and
+	 * nothing created on an ended id, 0 without a document, 1 for a copy
+	 * with the session lifetime beside the kept old document
+	 */
+	public function theCopyIsRefusedOnAnEndedIdInTheSameStep(): bool
+	{
+		$client = $this->connection->getClient();
+		$functions = new Functions(
+			Handler::LIBRARIES,
+			$this->connection,
+			self::PREFIX,
+		);
+		
+		$session = $this->session();
+		$session->set(['a'], 1);
+		$sessionId = (string)$session->getSessionId();
+		$copyKey = self::PREFIX . ':' . bin2hex(random_bytes(16));
+		$refusedKey = self::PREFIX . ':' . bin2hex(random_bytes(16));
+		$emptyKey = self::PREFIX . ':' . bin2hex(random_bytes(16));
+		
+		$copied = $functions->call('session_copy', [
+			self::PREFIX . ':' . $sessionId,
+			$copyKey,
+			$this->markKey($sessionId),
+		], [60000]);
+		$copyTtl = (int)$client->pttl($copyKey);
+		
+		$unwrittenId = bin2hex(random_bytes(16));
+		$nothing = $functions->call('session_copy', [
+			self::PREFIX . ':' . $unwrittenId,
+			$emptyKey,
+			$this->markKey($unwrittenId),
+		], [60000]);
+		
+		$client->set($this->markKey($sessionId), '1', ['EX' => 60]);
+		$refused = $functions->call('session_copy', [
+			self::PREFIX . ':' . $sessionId,
+			$refusedKey,
+			$this->markKey($sessionId),
+		], [60000]);
+		
+		$created = (int)$client->exists($refusedKey, $emptyKey);
+		$kept = (int)$client->exists(self::PREFIX . ':' . $sessionId) === 1;
+		$client->del($copyKey, $refusedKey, $emptyKey);
+		
+		return (int)$copied === 1
+			&& $copyTtl > 0
+			&& $copyTtl <= 60000
+			&& (int)$nothing === 0
+			&& (int)$refused === -1
+			&& $created === 0
+			&& $kept === true;
 	}
 	
 	/**
@@ -817,6 +1821,177 @@ class RedisJson extends Test
 	}
 	
 	/**
+	 * A write refused by a value lock waits for the release; when the
+	 * session is destroyed during that wait, its second attempt is
+	 * dropped as well, and that request reports the refusal
+	 */
+	public function aWriteWaitingForALockIsDroppedWhenTheSessionIsDestroyedMeanwhile(): bool
+	{
+		return $this->droppedAfterTheWait('blind');
+	}
+	
+	/**
+	 * The same for a removal, an increment and an append: their second
+	 * attempt after the wait is dropped on the ended id too
+	 */
+	public function everyKindOfWriteWaitingForALockIsDroppedWhenTheSessionIsDestroyedMeanwhile(): bool
+	{
+		foreach(['blind-remove', 'blind-increment', 'blind-append'] as $mode)
+		{
+			if($this->droppedAfterTheWait($mode) === false)
+			{
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	/**
+	 * Starts a client process whose blind write ($mode) waits for a lock of
+	 * a third request, destroys the session during that wait, then releases
+	 * the lock: true when the second attempt was dropped and the client's
+	 * handler reported it
+	 */
+	protected function droppedAfterTheWait(
+		string $mode,
+	): bool
+	{
+		$session = $this->session();
+		$session->set(['v'], 'old');
+		
+		// a third request on the same id holds the lock
+		$holder = $this->bind((string)$session->getSessionId());
+		$holder->getLocked(['v']);
+		
+		$process = Parallel::spawn($this->clientCommand($mode, $session));
+		if($process === null)
+		{
+			return false;
+		}
+		
+		try
+		{
+			$waited = $this->waitForWaiter($session, ['v']);
+			
+			$session->destroy();
+			$holder->releaseLock(['v']);
+			
+			// the client's second attempt comes after the release
+			Parallel::close($process);
+			$process = null;
+			
+			// what the client's handler reported after its write
+			$reported = $this->connection->getClient()
+				->get($this->clientKey('reported', $session));
+			
+			return $waited === true
+				&& $session->exists() === false
+				&& $reported === '1';
+		}
+		finally
+		{
+			Parallel::close($process);
+			$this->clearClientKeys($session);
+		}
+	}
+	
+	/**
+	 * remove() honors a value lock of another request the way set() does:
+	 * it waits for the release and removes what the holder wrote
+	 */
+	public function removeWaitsForAValueLockedByAnotherRequest(): bool
+	{
+		$session = $this->session();
+		$session->set(['v'], 'old');
+		
+		$process = Parallel::spawn($this->clientCommand('writer', $session));
+		if($process === null)
+		{
+			return false;
+		}
+		
+		try
+		{
+			if($this->waitForFlag($session) === false)
+			{
+				return false;
+			}
+			
+			// the two requests overlap: the lock is held when remove() starts,
+			// and remove() returns only after the holder was about to release
+			$heldBefore = $this->isLocked($session, ['v']);
+			$session->remove(['v']);
+			$releasingAfter = $this->isReleasing($session);
+			
+			// the holder writes "new" on its release: the value is gone
+			// only when the removal came after that write
+			Parallel::close($process);
+			$process = null;
+			
+			return $heldBefore === true
+				&& $releasingAfter === true
+				&& $session->has(['v']) === false;
+		}
+		finally
+		{
+			Parallel::close($process);
+			$this->clearClientKeys($session);
+		}
+	}
+	
+	/**
+	 * A lock above the value, on a parent or on the whole session, holds
+	 * a removal back the same way
+	 */
+	public function removeWaitsForALockAboveTheValue(): bool
+	{
+		foreach(['parent' => ['basket'], 'root' => []] as $mode => $lockedPath)
+		{
+			$session = $this->session();
+			$session->set(['basket', 'products'], ['old']);
+			
+			$process = Parallel::spawn($this->clientCommand($mode, $session));
+			if($process === null)
+			{
+				return false;
+			}
+			
+			try
+			{
+				if($this->waitForFlag($session) === false)
+				{
+					return false;
+				}
+				
+				// the overlap, as in removeWaitsForAValueLockedByAnotherRequest
+				$heldBefore = $this->isLocked($session, $lockedPath);
+				$session->remove(['basket', 'products']);
+				$releasingAfter = $this->isReleasing($session);
+				
+				// the holder writes basket.products on its release
+				Parallel::close($process);
+				$process = null;
+				
+				if($heldBefore === false
+					|| $releasingAfter === false
+					|| $session->has(['basket', 'products']) === true
+					|| $session->has(['basket']) === false)
+				{
+					return false;
+				}
+			}
+			finally
+			{
+				Parallel::close($process);
+				$this->clearClientKeys($session);
+			}
+		}
+		
+		return true;
+	}
+	
+	/**
 	 * Parallel increments from multiple processes must never lose an
 	 * update - the increment is a single atomic server-side function
 	 */
@@ -856,7 +2031,8 @@ class RedisJson extends Test
 	#[Override]
 	public function finalize(): void
 	{
-		foreach($this->sessions as $session)
+		$marks = [];
+		foreach($this->sessions as $index => $session)
 		{
 			try
 			{
@@ -866,8 +2042,19 @@ class RedisJson extends Test
 			{
 				// cleanup only
 			}
+			
+			// destroy() marks the id it ends on, rename() the first one
+			[$prefix, $sessionId] = $this->opened[$index];
+			$marks[] = $this->markKey($sessionId, $prefix);
+			$marks[] = $this->markKey((string)$session->getSessionId(), $prefix);
 		}
 		$this->sessions = [];
+		$this->opened = [];
+		
+		if($marks !== [])
+		{
+			$this->connection->getClient()->del($marks);
+		}
 	}
 	
 	/**

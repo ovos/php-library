@@ -55,6 +55,7 @@ Request C → get('basket.products')       → waits (Pub/Sub) only for THAT val
 | `<prefix>:<sid>` | RedisJSON document, sliding `PEXPIRE` = `session.lifetime` |
 | `<prefix>:<sid>:<path>:lock` | per-value MemoLock lock (only while held) |
 | `<prefix>:<sid>:<path>:channel` | Pub/Sub release channel (not a key) |
+| `<prefix>:<sid>:retired` | retired mark of a destroyed or renamed id, lives `RedisJson::RETIRED_SECONDS` (300 s); writes to the id are dropped while it exists; after a rename it holds the new id |
 | `<prefix>:activity` | sorted set `sid → last activity` (active-user counting) |
 
 Session ids are 32 hex chars (`random_bytes(16)`); a well-formed cookie id
@@ -103,9 +104,9 @@ when the service is built, so a typo never goes unnoticed. phpredis's
 session locking is off unless `locking_enabled: 1` is set.
 
 Requirements: the RedisJSON module (bundled with Redis 8) on the session
-Redis; the Lua write functions pass multiple keys (the document and the
-value-lock keys), so on a Redis Cluster the prefix must carry a
-`{hash-tag}`.
+Redis; the Lua write functions pass multiple keys (the document, its
+retired mark and the value-lock keys), so on a Redis Cluster the prefix
+must carry a `{hash-tag}`.
 
 Cookie notes: with `session.cookie_lifetime > 0` the cookie is re-sent on
 every request, so its expiry **slides together with the document TTL**
@@ -153,7 +154,70 @@ Lifecycle, handler-agnostic like the rest of the path API:
 $session->getId();          // the active session id (null on the CLI)
 $session->regenerateId();   // fresh id on login/privilege change
 $session->destroy();        // logout: delete the data, continue on a fresh id
+$session->isRetired();      // json: another request ended this request's id
 ```
+
+Under `json`, `destroy()` and `regenerateId()` retire the old id for five
+minutes: a write that reaches it afterwards, from a request that was
+already running, is dropped, so the old session does not come back. A
+dropped `increment()` or `append()` returns `null`, and `update()` returns
+the new value without storing it. `regenerateId(false)` keeps the old id
+writable.
+
+`destroy()` also ends the id that replaced its own. When another request
+has already given the session a new id, a logout from a request still on
+the old id ends the new id too, and the one after that, up to
+`RedisJson::SUCCESSOR_STEPS` ids. A logout therefore does not lose to an id
+change that happened just before it. Two limits: the old id names its
+successor only while its retired mark exists (five minutes), and
+`regenerateId(false)` leaves no mark, so a copy made that way is not found.
+Someone who holds a session's previous id can, within those five minutes,
+end the session by a logout - nothing more: the new id cannot be read
+through the old one. If the session cannot be ended, `destroy()` throws.
+
+`startFresh()` is for a request that wants to begin a session, a login, and
+finds its id ended (`isRetired()`): it continues on a fresh, empty id and
+leaves the id that replaced the ended one alone, because that one belongs
+to the request that won. `destroy()` there would sign that request out.
+
+A request on an id that another request ended (one that was still running
+then, or a later one from a browser that still holds the id) is in this
+position until the mark expires; after that the id is an unused id again:
+
+- reads nothing: the data was deleted or moved to the new id;
+- has its writes dropped;
+- cannot take a new id: `regenerateId()` and `regenerateId(false)` return
+  `false`, send no cookie and the request keeps the ended id, so it never
+  hands the browser a new session while the mark exists;
+- can ask: `isRetired()` turns `true` once a write was dropped or
+  `regenerateId()` was refused. It tells only what this request has met
+  and asks Redis nothing; under `php` it is always `false`;
+- gets a fresh, empty, usable id only from `destroy()`, for example
+  before an explicit login.
+
+Under `json`, `regenerateId()` returns `false` for three reasons: there is
+no json handler (on the CLI), the headers are already sent, or the id has
+ended. Only the last one means the session is over, so never decide on
+`false` alone; ask `isRetired()`:
+
+```php
+if($session->regenerateId() === false && $session->isRetired())
+{
+	// another request ended this id: store nothing here
+}
+```
+
+What the mark cannot do:
+
+- After the headers are sent, `destroy()` still deletes the data but
+  cannot send the new id. The browser stays on the ended id, and its
+  writes are dropped until the mark expires.
+- With `session.cookie_lifetime` above 0 the cookie is sent again on every
+  request. A request that started before a logout and answers after it
+  puts the ended id back into the browser, with the same result.
+- The mark is a key with a lifetime, far shorter than a session's. Under
+  the `volatile-ttl` eviction policy Redis evicts it before the sessions:
+  the id then takes writes again, and a logout no longer finds the new id.
 
 ### Read-modify-write: update()
 
@@ -194,11 +258,12 @@ the `php` handler `getLocked()` is a plain read - the native session-wide
 lock already serializes requests.
 
 **Writes honor locks too, atomically.** A blind `set()`/`increment()`/
-`append()` from another request does not sail past a held lock: the Lua
-side checks the lock keys in the same atomic step as the write and
-refuses while one is held; the writer then waits for ONE release and
-retries - unconditionally on the retry (availability over strictness,
-the lock TTL bounds the wait). Your own locks never block you.
+`append()`/`remove()` from another request does not sail past a held
+lock: the Lua side checks the lock keys in the same atomic step as the
+write and refuses while one is held; the writer then waits for ONE
+release and retries - regardless of locks on the retry (availability
+over strictness, the lock TTL bounds the wait). Your own locks never
+block you.
 
 ![Per-value locks — a waiting reader woken by Pub/Sub, and the atomic write guard](docs/session/locking.png)
 
@@ -309,11 +374,14 @@ does **not** apply to the json handler - the native machinery is bypassed.
 creates carries a TTL by construction:
 
 - the **document**: every write function (`session_set` / `session_increment`
-  / `session_append` / `session_rename`) ends with `PEXPIRE lifetime`, and the
-  once-per-request `touch()` slides it on reads too - a session lives exactly
-  `lifetime` past its last activity, then Redis expires it;
+  / `session_append` / `session_remove` / `session_rename`) ends with
+  `PEXPIRE lifetime`, and the once-per-request `touch()` slides it on reads
+  too - a session lives exactly `lifetime` past its last activity, then
+  Redis expires it;
 - **locks**: always `SET ... PX lock_ttl_ms` - a crashed holder's lock
   self-collects within milliseconds;
+- the **retired mark** of a destroyed or renamed id: set with a lifetime of
+  `RETIRED_SECONDS`, after which the id is an unused id again;
 - the **activity sorted set** deliberately has *no* TTL (a `volatile-*`
   eviction policy can then never evict it); its stale members are trimmed
   opportunistically - on every `countActive()` and on ~1% of touches - so it
@@ -331,7 +399,8 @@ memory pressure `volatile-lru`/`volatile-ttl` may evict *live* sessions early
 On a dedicated session instance prefer `noeviction` with adequate
 `maxmemory`; on an instance shared with a cache, `volatile-ttl` is a
 reasonable compromise (short-lived cache entries are evicted long before
-day-long sessions).
+day-long sessions), but it also evicts the five-minute retired marks long
+before the sessions (see the lifecycle part above).
 
 ## Value encoding
 
@@ -387,8 +456,9 @@ editing `index.fields` recreates the index instead of quietly serving
 searches against the old shape (redis re-indexes the documents in the
 background). Documents are indexed as they are written. **Hard
 constraint**: RediSearch only indexes **database 0** - `ensure()` refuses
-any other database loudly. Locks/activity keys under the same prefix are
-not JSON and are skipped by the index automatically.
+any other database loudly. Locks, the activity set and the retired marks
+under the same prefix are not JSON and are skipped by the index
+automatically.
 
 ## Migration notes (php → json)
 

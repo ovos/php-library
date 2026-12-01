@@ -6,11 +6,13 @@
 	All writes slide the session expiration (ttl_ms) and stamp the document
 	creation time into a reserved "__meta" object on first write.
 
-	Write functions accept the value's foreign lock keys after the document
-	key and refuse to write while one is held, returning a "__locked__:<n>"
-	marker instead (n = the 0-based index into the lock keys) - the caller
-	waits for that lock and retries. On a Redis Cluster every key passed to
-	a function must share the document's hash slot (hashtag prefixes).
+	Write functions accept keys after the document key and refuse to write
+	while one of them exists, returning a "__locked__:<n>" marker instead
+	(n = the 0-based index among those keys). The handler passes the id's
+	retired mark first - a refusal there drops the write - and then the
+	value's foreign lock keys - the caller waits for that lock and retries.
+	On a Redis Cluster every key passed to a function must share the
+	document's hash slot (hashtag prefixes).
 
 	@author Marcin Gil <mg@ovos.at>
 ]]
@@ -60,9 +62,10 @@ local function session_ensure_parents(key, segments, last)
 	end
 end
 
--- The "__locked__:<n>" marker when one of the lock keys (KEYS[first..])
--- is currently held - a write must not sail past a value lock taken by
--- another request (the caller filters out its own locks); nil when free
+-- The "__locked__:<n>" marker when one of the refusing keys (KEYS[first..])
+-- exists - a write must not revive a retired id nor sail past a value
+-- lock taken by another request (the caller filters out its own locks);
+-- nil when free
 local function session_locked(keys, first)
 	for i = first, #keys do
 		if redis.call('EXISTS', keys[i]) == 1 then
@@ -175,13 +178,49 @@ local function session_append(keys, args)
 end
 redis.register_function('[prefix]session_append', session_append)
 
--- Moves a session document to a new id (session id regeneration)
--- Multi-key: on a Redis Cluster both keys must share a hash slot
--- keys: [old document, new document] args: [ttl_ms]
+-- Deletes the value at a nested path; never creates the document or a
+-- parent; returns the number of deleted values
+-- keys: [document, lock...] args: [ttl_ms, path_json]
+local function session_remove(keys, args)
+	local locked = session_locked(keys, 2)
+	if locked then
+		return locked
+	end
+
+	local key = keys[1]
+	local ttl_ms = tonumber(args[1])
+	local segments = cjson.decode(args[2])
+
+	local deleted = redis.call('JSON.DEL', key,
+		session_path(segments, 1, #segments))
+	redis.call('PEXPIRE', key, ttl_ms)
+
+	return deleted
+end
+redis.register_function('[prefix]session_remove', session_remove)
+
+-- Moves a session document to a new id (session id regeneration); with a
+-- third key, the old id's retired mark is set first, whether or not there
+-- is a document to move. The mark holds the new id (the third argument),
+-- so that ending the old id later can end the new one too; a caller that
+-- passes no new id gets '1', which names no id. When that mark already
+-- exists, another request has ended the old id: nothing is moved or
+-- created and -1 is returned
+-- Multi-key: on a Redis Cluster all keys must share a hash slot
+-- keys: [old document, new document, retired mark?]
+-- args: [ttl_ms, retired_ms?, new_id?]
 local function session_rename(keys, args)
 	local old_key = keys[1]
 	local new_key = keys[2]
 	local ttl_ms = tonumber(args[1])
+
+	if keys[3] then
+		if redis.call('EXISTS', keys[3]) == 1 then
+			return -1
+		end
+
+		redis.call('SET', keys[3], args[3] or '1', 'PX', args[2])
+	end
 
 	if redis.call('EXISTS', old_key) == 0 then
 		return 0
@@ -193,3 +232,45 @@ local function session_rename(keys, args)
 	return 1
 end
 redis.register_function('[prefix]session_rename', session_rename)
+
+-- Copies a session document to a new id and keeps the old one (an id
+-- regeneration that leaves the old id usable). The mark check and the copy
+-- are one step: when the old id's retired mark exists, another request has
+-- ended it, nothing is created and -1 is returned. 0 when there is no
+-- document to copy, 1 after the copy
+-- keys: [old document, new document, retired mark] args: [ttl_ms]
+local function session_copy(keys, args)
+	if redis.call('EXISTS', keys[3]) == 1 then
+		return -1
+	end
+
+	if redis.call('COPY', keys[1], keys[2]) == 0 then
+		return 0
+	end
+
+	redis.call('PEXPIRE', keys[2], args[1])
+
+	return 1
+end
+redis.register_function('[prefix]session_copy', session_copy)
+
+-- Ends a session id in one step: sets its retired mark, deletes its
+-- document and removes it from the activity set. A mark that is already
+-- there keeps its value, which may be the id a rename moved the session
+-- to, and only gets a fresh lifetime. Returns the value the mark holds
+-- afterwards, always a string: a caller can tell it from a failed call
+-- keys: [document, retired mark, activity] args: [retired_ms, value, session_id]
+local function session_end(keys, args)
+	local previous = redis.call('GET', keys[2])
+	if previous then
+		redis.call('PEXPIRE', keys[2], args[1])
+	else
+		redis.call('SET', keys[2], args[2], 'PX', args[1])
+	end
+
+	redis.call('UNLINK', keys[1])
+	redis.call('ZREM', keys[3], args[3])
+
+	return previous or args[2]
+end
+redis.register_function('[prefix]session_end', session_end)

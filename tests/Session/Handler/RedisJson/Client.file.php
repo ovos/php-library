@@ -22,7 +22,16 @@ use function usleep;
  * proc_open there) with two CLI arguments: a mode and a session id.
  *
  * - "writer": lock the "v" value, raise a flag key, keep the lock for
- *   700ms, then write "new" (which releases the lock and notifies)
+ *   700ms, raise a "releasing" key, then write "new" (which releases the
+ *   lock and notifies)
+ * - "parent": the same with a lock on "basket", writing
+ *   {"products": ["new"]} there
+ * - "root": the same with a lock on the whole session, writing
+ *   {"basket": {"products": ["new"]}} as the document
+ * - "blind": write "late" to "v" without a lock, then store in a
+ *   "reported" key whether the handler reports a refusal by the mark
+ * - "blind-remove", "blind-increment", "blind-append": the same with
+ *   remove(), increment() or append() on "v"
  * - "increment": increment the "counter" value 20 times
  *
  * @author Marcin Gil <mg@ovos.at>
@@ -86,7 +95,15 @@ class Client
 		
 		match($mode)
 		{
-			'writer' => $this->write($session, $connection),
+			'writer' => $this->write($session, $connection, ['v'], 'new'),
+			'parent' => $this->write($session, $connection, ['basket'],
+				['products' => ['new']]),
+			'root' => $this->write($session, $connection, [],
+				['basket' => ['products' => ['new']]]),
+			'blind' => $this->blind($session, $connection, 'set'),
+			'blind-remove' => $this->blind($session, $connection, 'remove'),
+			'blind-increment' => $this->blind($session, $connection, 'increment'),
+			'blind-append' => $this->blind($session, $connection, 'append'),
 			'increment' => $this->increment($session),
 			default => null,
 		};
@@ -95,9 +112,11 @@ class Client
 	protected function write(
 		RedisJson $session,
 		Connection $connection,
+		array $path,
+		mixed $value,
 	): void
 	{
-		$session->getLocked(['v']);
+		$session->getLocked($path);
 		
 		// signal the parent test that the lock is held
 		$connection->getClient()->set(
@@ -108,7 +127,36 @@ class Client
 		
 		// keep readers waiting, then write - set() releases and notifies
 		usleep(700000);
-		$session->set(['v'], 'new');
+		
+		// raised before the release: a request that waited for it finds
+		// the key once its wait is over
+		$connection->getClient()->set(
+			self::PREFIX . ':releasing:' . $session->getSessionId(),
+			'1',
+			['EX' => 30],
+		);
+		$session->set($path, $value);
+	}
+	
+	protected function blind(
+		RedisJson $session,
+		Connection $connection,
+		string $write,
+	): void
+	{
+		match($write)
+		{
+			'remove' => $session->remove(['v']),
+			'increment' => $session->increment(['v']),
+			'append' => $session->append(['v'], 'late'),
+			default => $session->set(['v'], 'late'),
+		};
+		
+		$connection->getClient()->set(
+			self::PREFIX . ':reported:' . $session->getSessionId(),
+			$session->isRetired() === true ? '1' : '0',
+			['EX' => 30],
+		);
 	}
 	
 	protected function increment(

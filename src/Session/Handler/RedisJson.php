@@ -39,6 +39,7 @@ use function is_string;
 use function json_decode;
 use function json_encode;
 use function mb_check_encoding;
+use function preg_match;
 use function random_int;
 use function serialize;
 use function str_replace;
@@ -67,8 +68,17 @@ use const JSON_UNESCAPED_UNICODE;
  * value locked by another request waits for that release. Writes honor
  * foreign locks server-side: the Lua functions check the lock keys
  * atomically with the write and refuse while one is held - the caller
- * waits for one release and retries (then unconditionally: availability
- * over strictness, the lock TTL bounds the wait).
+ * waits for one release and retries (then regardless of the locks:
+ * availability over strictness, the lock TTL bounds the wait).
+ *
+ * destroy() and rename() leave a retired mark on the old id for
+ * RETIRED_SECONDS: a write to that id from a request still running on
+ * it is dropped, so the document does not come back, and that request
+ * cannot rename the id either. isRetired() tells such a request what it
+ * met; only open() with a fresh id (destroy() in the service) ends that.
+ * A rename's mark holds the new id: a destroy() from a request still on
+ * the old id ends the new id too, so a logout cannot lose to an id
+ * regeneration that came first.
  *
  * @author Marcin Gil <mg@ovos.at>
  */
@@ -89,13 +99,43 @@ class RedisJson
 	public const string JOURNEY_ACTION = Store::JOURNEY_ACTION;
 	
 	/**
-	 * The reply marker of a write refused by a foreign value lock,
-	 * followed by the 0-based index into the lock keys passed along
+	 * The reply marker of a refused write, followed by the 0-based index
+	 * of the refusing key among the keys after the document: 0 is the
+	 * retired mark, 1 and up the foreign value locks
 	 */
 	public const string LOCKED = '__locked__:';
 	
 	// Key types (prefixed like the MemoLock lock/channel keys)
 	public const string TYPE_ACTIVITY = 'activity';
+	
+	public const string TYPE_RETIRED = 'retired';
+	
+	/**
+	 * How long a destroyed or renamed id refuses writes
+	 * Unit: seconds
+	 */
+	public const int RETIRED_SECONDS = 300;
+	
+	/**
+	 * The mark's value when no new id replaced the ended one; a rename
+	 * stores the new id instead, and this value never matches
+	 * SESSION_ID_PATTERN
+	 */
+	public const string RETIRED_NO_SUCCESSOR = '1';
+	
+	/**
+	 * How many new ids destroy() ends after its own, following the marks
+	 * of the renames between them; bounds the work when the marks form a
+	 * long chain or a loop
+	 */
+	public const int SUCCESSOR_STEPS = 5;
+	
+	/**
+	 * The session id format: 32 lowercase hex characters, as the service
+	 * mints them; a mark's value is followed only when it matches (\z, not
+	 * $: a trailing line break does not pass)
+	 */
+	public const string SESSION_ID_PATTERN = '/^[a-f0-9]{32}\z/';
 	
 	/**
 	 * JSON.TYPE results that peek() materializes as plain values
@@ -160,6 +200,12 @@ class RedisJson
 	 */
 	protected array $lockedPaths = [];
 	
+	/**
+	 * The bound id refused a write or a rename of this request because
+	 * another request had ended it (its retired mark exists)
+	 */
+	protected bool $retired = false;
+	
 	public function __construct(
 		Connection $connection,
 		Connection $queueConnection,
@@ -205,13 +251,15 @@ class RedisJson
 	}
 	
 	/**
-	 * Binds the handler to a session id - no I/O happens here
+	 * Binds the handler to a session id - no I/O happens here; that the
+	 * previous id was ended by another request does not carry over
 	 */
 	public function open(
 		string $sessionId,
 	): static
 	{
 		$this->sessionId = $sessionId;
+		$this->retired = false;
 		
 		return $this;
 	}
@@ -219,6 +267,17 @@ class RedisJson
 	public function isOpen(): bool
 	{
 		return $this->sessionId !== null;
+	}
+	
+	/**
+	 * Whether another request has ended the bound id while this one ran
+	 * on it, as far as this request has seen: true after its first write
+	 * that was dropped or rename that was refused by the retired mark;
+	 * reads do not check the mark, and asking does no I/O
+	 */
+	public function isRetired(): bool
+	{
+		return $this->retired;
 	}
 	
 	public function getSessionId(): ?string
@@ -501,21 +560,22 @@ class RedisJson
 		return is_array($types) === true && count($types) > 0;
 	}
 	
+	/**
+	 * Deletes the value at a nested path, never creating the document; a
+	 * lock held by another request is honored the way set() honors it,
+	 * and a lock this request holds on the path is released
+	 */
 	public function remove(
 		array $path,
 	): void
 	{
 		$this->ensureOpen();
-		
-		if(($client = $this->getClient()) === null)
-		{
-			return;
-		}
-		
 		$this->touch();
 		
-		$client->rawCommand('JSON.DEL',
-			$this->key(), $this->jsonPath($path));
+		$this->write('session_remove', $path, [
+			$this->lifetime * 1000,
+			$this->encodePath($path),
+		]);
 		
 		$this->releaseLock($path);
 	}
@@ -722,29 +782,49 @@ class RedisJson
 	}
 	
 	/**
-	 * Deletes the session document
+	 * Deletes the session document and retires its id: writes from a
+	 * request still running on it are dropped for RETIRED_SECONDS. When
+	 * another request had already moved the session to a new id, that id
+	 * is ended the same way, and the id after it, up to SUCCESSOR_STEPS;
+	 * without $followSuccessors only the own id ends
 	 */
-	public function destroy(): void
+	public function destroy(
+		bool $followSuccessors = true,
+	): void
 	{
 		$this->ensureOpen();
 		$this->releaseLocks();
 		
-		if(($client = $this->getClient()) === null)
+		if($this->getClient() === null)
 		{
 			return;
 		}
 		
-		$client->pipeline()
-			->unlink($this->key())
-			->zRem($this->activityKey(), $this->sessionId)
-			->exec();
+		// the own id first: once it is marked, no rename of it can succeed,
+		// so the new id its mark names now is the only one there will be
+		$successor = $this->retire((string)$this->sessionId);
+		if($followSuccessors === false)
+		{
+			return;
+		}
+		
+		// each step marks the next id and reads where it went in one call: a
+		// rename of that id either came first and is followed, or is refused
+		for($step = 0; $step < self::SUCCESSOR_STEPS && $successor !== null; $step++)
+		{
+			$successor = $this->retire($successor);
+		}
 	}
 	
 	/**
 	 * Moves the document to a new session id (id regeneration); held
-	 * locks are released first - they belong to the old id
+	 * locks are released first - they belong to the old id; unless the
+	 * old document is kept, the old id is retired as by destroy(), its
+	 * mark holding the new id
 	 * Returns false when there was no document to move (a session that
-	 * was never written) - the id switch is still performed
+	 * was never written) - the id switch is still performed - and when
+	 * another request has already ended the old id: then nothing moves,
+	 * the handler keeps the old id and isRetired() turns true
 	 */
 	public function rename(
 		string $newSessionId,
@@ -758,28 +838,30 @@ class RedisJson
 		$oldKey = $this->key();
 		$newKey = $this->prefixer->prefix($newSessionId);
 		
-		if($deleteOld === true)
-		{
-			$renamed = (int)$this->functions->call('session_rename',
-				[$oldKey, $newKey],
+		// one atomic step either way, document or not: the move marks the
+		// old id with the new one, the copy keeps the old id unmarked; a mark
+		// that is already there refuses both with -1
+		$moved = (int)($deleteOld === true
+			? $this->functions->call('session_rename',
+				[$oldKey, $newKey, $this->retiredKey()],
+				[$this->lifetime * 1000, self::RETIRED_SECONDS * 1000, $newSessionId],
+			)
+			: $this->functions->call('session_copy',
+				[$oldKey, $newKey, $this->retiredKey()],
 				[$this->lifetime * 1000],
-			) === 1;
-		}
-		else
+			));
+		if($moved === -1)
 		{
-			$renamed = false;
-			if(($client = $this->getClient()) !== null)
-			{
-				$renamed = (int)$client->rawCommand('COPY',
-					$oldKey, $newKey) === 1;
-				if($renamed === true)
-				{
-					$client->pExpire($newKey, $this->lifetime * 1000);
-				}
-			}
+			$this->retired = true;
+			
+			return false;
 		}
 		
+		$renamed = $moved === 1;
+		
+		// the new id has refused nothing yet
 		$this->sessionId = $newSessionId;
+		$this->retired = false;
 		
 		if(($client = $this->getClient()) !== null)
 		{
@@ -803,6 +885,45 @@ class RedisJson
 	public function close(): void
 	{
 		$this->releaseLocks();
+	}
+	
+	/**
+	 * Ends one id in one atomic call: sets its retired mark, deletes its
+	 * document and its activity entry. A mark that is already there keeps
+	 * its value, the new id a rename wrote into it, which is returned; null
+	 * when the id was not moved
+	 *
+	 * @throws Exception when the call failed: the id may not be ended
+	 */
+	protected function retire(
+		string $sessionId,
+	): ?string
+	{
+		$movedTo = $this->functions->call('session_end',
+			[
+				$this->prefixer->prefix($sessionId),
+				$this->retiredKey($sessionId),
+				$this->activityKey(),
+			],
+			[
+				self::RETIRED_SECONDS * 1000,
+				self::RETIRED_NO_SUCCESSOR,
+				$sessionId,
+			],
+		);
+		
+		// the function always answers the mark's value: anything else is a
+		// failed call, and a logout must not pass for done then
+		if(is_string($movedTo) === false)
+		{
+			throw new Exception(
+				'The session could not be ended.');
+		}
+		
+		// keys are built only from a value that is a session id
+		return preg_match(self::SESSION_ID_PATTERN, $movedTo) === 1
+			? $movedTo
+			: null;
 	}
 	
 	/**
@@ -859,11 +980,13 @@ class RedisJson
 	}
 	
 	/**
-	 * Calls a write function with the path's foreign-lock keys passed as
-	 * extra KEYS - the Lua side refuses to write over a value locked by
-	 * another request (the check and the write are atomic); one release
-	 * is awaited, then the write is retried unconditionally: availability
-	 * over strictness, the lock TTL bounds the wait
+	 * Calls a write function with the id's retired mark and the path's
+	 * foreign-lock keys passed as extra KEYS - the Lua side refuses to
+	 * write to a retired id or over a value locked by another request
+	 * (the check and the write are atomic); a retired id drops the write,
+	 * a lock is awaited once and the write retried regardless of the
+	 * locks: availability over strictness, the lock TTL bounds the wait
+	 * Returns null for a dropped write, which isRetired() then reports
 	 */
 	protected function write(
 		string $function,
@@ -884,25 +1007,57 @@ class RedisJson
 			$lockKeys[] = $this->lockKey($lockId);
 		}
 		
+		// the mark first: a retired id is refused at 0 and never waits
 		$result = $this->functions->call($function,
-			[$this->key(), ...$lockKeys],
+			[$this->key(), $this->retiredKey(), ...$lockKeys],
 			$arguments,
 		);
 		
-		if(is_string($result) === true
-			&& str_starts_with($result, self::LOCKED) === true)
+		$refused = $this->refusedAt($result);
+		if($refused === 0)
 		{
-			$index = (int)substr($result, strlen(self::LOCKED));
-			$this->memoLock->waitForRelease($lockIds[$index] ?? $lockIds[0]);
+			$this->retired = true;
 			
-			// the holder had its chance - write unconditionally now
+			return null;
+		}
+		
+		if($refused !== null)
+		{
+			$this->memoLock->waitForRelease($lockIds[$refused - 1] ?? $lockIds[0]);
+			
+			// the holder had its chance - only the mark still refuses, the
+			// id may have been retired during the wait
 			$result = $this->functions->call($function,
-				[$this->key()],
+				[$this->key(), $this->retiredKey()],
 				$arguments,
 			);
+			
+			if($this->refusedAt($result) !== null)
+			{
+				$this->retired = true;
+				
+				return null;
+			}
 		}
 		
 		return $result;
+	}
+	
+	/**
+	 * The index of the key that refused a write (see LOCKED), null for a
+	 * write that went through
+	 */
+	protected function refusedAt(
+		mixed $result,
+	): ?int
+	{
+		if(is_string($result) === false
+			|| str_starts_with($result, self::LOCKED) === false)
+		{
+			return null;
+		}
+		
+		return (int)substr($result, strlen(self::LOCKED));
 	}
 	
 	/**
@@ -1035,6 +1190,18 @@ class RedisJson
 	{
 		return $this->prefixer
 			->prefix(self::TYPE_ACTIVITY);
+	}
+	
+	/**
+	 * The retired mark beside the document of the bound id (or the given
+	 * one), under the same prefix (and so the same cluster slot)
+	 */
+	protected function retiredKey(
+		?string $sessionId = null,
+	): string
+	{
+		return $this->prefixer->prefix($sessionId ?? (string)$this->sessionId)
+			. ':' . self::TYPE_RETIRED;
 	}
 	
 	/**

@@ -70,7 +70,7 @@ class Session extends Service
 	/**
 	 * The session id format minted (and accepted) by the json handler
 	 */
-	public const string SESSION_ID_PATTERN = '/^[a-f0-9]{32}$/';
+	public const string SESSION_ID_PATTERN = RedisJson::SESSION_ID_PATTERN;
 	
 	protected ArrayObject $config;
 	protected ArrayObject $cookiesConfig;
@@ -237,6 +237,12 @@ class Session extends Service
 	}
 	
 	/**
+	 * Moves the session to a fresh id and sends that id in the cookie.
+	 * Under json it answers false and sends no cookie when another request
+	 * has already ended the id (logout, or a regeneration of its own):
+	 * such a request keeps its id and isRetired() turns true; only
+	 * destroy() gives it a new one
+	 *
 	 * @see https://www.php.net/session_regenerate_id
 	 */
 	public function regenerateId(
@@ -261,12 +267,31 @@ class Session extends Service
 			
 			$sessionId = $this->createSessionId();
 			$this->jsonHandler->rename($sessionId, $deleteOldSession);
+			
+			// the handler kept the old id: it was ended by another request,
+			// and a cookie from this one would hand the browser a session
+			if($this->jsonHandler->getSessionId() !== $sessionId)
+			{
+				return false;
+			}
+			
 			$this->sendCookie($sessionId);
 			
 			return true;
 		}
 		
 		return session_regenerate_id($deleteOldSession);
+	}
+	
+	/**
+	 * Whether this request found its session id ended by another request
+	 * (json handler: a dropped write or a refused regenerateId()). It
+	 * reports only what this request has seen, does no storage I/O and
+	 * starts nothing; always false under the php handler
+	 */
+	public function isRetired(): bool
+	{
+		return $this->jsonHandler?->isRetired() === true;
 	}
 	
 	/**
@@ -338,9 +363,11 @@ class Session extends Service
 	 * Destroys the session entirely - the standard logout lifecycle:
 	 * deletes the stored data and continues on a FRESH id, because the
 	 * destroyed one must never be reusable. Under json the document and
-	 * its activity entry are dropped and the held locks released; under
-	 * php the native machinery rotates the id itself. The CLI's local
-	 * array simply empties.
+	 * its activity entry are dropped and the held locks released; when
+	 * another request has already moved the session to a new id, that id
+	 * ends too. Under php the native machinery rotates the id itself. The
+	 * CLI's local array simply empties. It is also the one way for a
+	 * request whose id another request has ended to get a usable id again.
 	 */
 	public function destroy(): void
 	{
@@ -351,7 +378,8 @@ class Session extends Service
 			$this->jsonHandler->destroy();
 			
 			// without sendable headers the id cannot rotate - the old
-			// cookie then points at a document that no longer exists
+			// cookie then points at a document that no longer exists;
+			// open() forgets that the old id was ended, so writes land again
 			$sessionId = $this->createSessionId();
 			$this->jsonHandler->open($sessionId);
 			if(headers_sent() === false)
@@ -366,6 +394,34 @@ class Session extends Service
 		if($this->request->isCli() === false)
 		{
 			session_regenerate_id(true);
+		}
+	}
+	
+	/**
+	 * Continues on a fresh, empty id and ends nothing but this request's
+	 * own id: for a request that wants to start a session, a login, and
+	 * finds its id ended by another request. Unlike destroy() it leaves the
+	 * id that replaced the ended one alone - that one belongs to the
+	 * request that won. Under php it is destroy().
+	 */
+	public function startFresh(): void
+	{
+		$this->start();
+		
+		if($this->jsonHandler === null)
+		{
+			$this->destroy();
+			
+			return;
+		}
+		
+		$this->jsonHandler->destroy(false);
+		
+		$sessionId = $this->createSessionId();
+		$this->jsonHandler->open($sessionId);
+		if(headers_sent() === false)
+		{
+			$this->sendCookie($sessionId);
 		}
 	}
 	
