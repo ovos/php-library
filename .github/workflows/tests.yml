@@ -40,10 +40,17 @@ jobs:
         # Redis 8+ bundles the query engine and the other modules,
         # the image entrypoint loads them (no redis-stack needed)
         image: redis:latest
-        # Set health checks to wait until redis has started
+        # The health check waits until redis has started: every second while
+        # it starts, then once an hour. Each check is a connection of its own,
+        # and a test that counts the connections the server received
+        # (RedisVersioned::aTimedOutCallLeavesNoLateReplyForTheNextRead, run
+        # here with EXCLUSIVE_SERVERS) failed whenever a check every 10 s fell
+        # into its window
         options: >-
           --health-cmd "redis-cli ping"
-          --health-interval 10s
+          --health-interval 1h
+          --health-start-period 60s
+          --health-start-interval 1s
           --health-timeout 5s
           --health-retries 5
         ports:
