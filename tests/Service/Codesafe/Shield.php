@@ -636,13 +636,14 @@ class Shield extends Test
 	 * signed-in user may do (can()), whether a browser session proved them
 	 * (session()) and the browser's Sec-Fetch-Site: a block the machine set
 	 * that names `edit_posts` lets through a signed-in user the app says
-	 * holds it and its session cookie proved, on a request from the site's
-	 * own page — observed as stepped back, the report tagged, the step back
+	 * holds it and its session cookie proved, on a POST from the site's own
+	 * page — observed as stepped back, the report tagged, the step back
 	 * stored, and a later visitor only observed, the report naming the
 	 * decision. The plugin's own can() and session() answer nothing: that
 	 * user, one the app says lacks it, one a token signed in, one whose
-	 * session the app does not say, and a request another site's page sent
-	 * are refused, nothing stored. Falsify: let the plugin's can() or
+	 * session the app does not say, a request another site's page sent, and
+	 * a link on the site's own page (a GET: the plugin says nothing of a
+	 * nonce) are refused, nothing stored. Falsify: let the plugin's can() or
 	 * session() answer true, or build the Facts without them — every
 	 * signed-in user or token client switches the block off, or no one can.
 	 */
@@ -698,8 +699,9 @@ class Shield extends Test
 			
 			return $plugin;
 		};
-		// one request to the patched action through a plugin, on a store of its own unless one is given: the verdict, the reports, the store
-		$judged = function(Plugin $plugin, string $site, ?Subject $subject = null) use ($payload): array
+		// one request to the patched action through a plugin, sent as $method, on a store of its own unless one is given: the verdict, the
+		// reports, the store
+		$judged = function(Plugin $plugin, string $site, ?Subject $subject = null, string $method = 'POST') use ($payload): array
 		{
 			$this->reports = [];
 			if($subject === null)
@@ -708,7 +710,7 @@ class Shield extends Test
 				$subject->kernel()->store()->write(Ruleset::fromPayload($payload, time())->toRecord(Kernel::sealKey('test-key')));
 			}
 			$saved = [$_SERVER, $_GET, $_POST];
-			$_SERVER = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/?action=fx_settings', 'HTTP_USER_AGENT' => 'Mozilla/5.0', 'REMOTE_ADDR' => '203.0.113.9'] + $_SERVER;
+			$_SERVER = ['REQUEST_METHOD' => $method, 'REQUEST_URI' => '/?action=fx_settings', 'HTTP_USER_AGENT' => 'Mozilla/5.0', 'REMOTE_ADDR' => '203.0.113.9'] + $_SERVER;
 			// the browser's word on where the request came from, or none
 			unset($_SERVER['HTTP_SEC_FETCH_SITE']);
 			if($site !== '')
@@ -735,6 +737,8 @@ class Shield extends Test
 		[$lacks, , $lacksStore] = $judged($plugin(true, false), 'same-origin');
 		[$crossSite, , $crossStore] = $judged($plugin(true, true), 'cross-site');
 		[$headerless] = $judged($plugin(true, true), '');
+		// a link on the site's own page: the plugin hands the kernel no word on a nonce, so a GET steps nothing back
+		[$link, , $linkStore] = $judged($plugin(true, true), 'same-origin', null, 'GET');
 		[$token, , $tokenStore] = $judged($plugin(true, true, false, false), 'same-origin');
 		[$unsaid, , $unsaidStore] = $judged($plugin(true, true, false, null), 'same-origin');
 		$entries = static fn(Subject $subject): array => array_map(static fn(array $entry): array => [$entry['rule'], $entry['at']],
@@ -744,14 +748,14 @@ class Shield extends Test
 			&& $stepped->outcome === Verdict::OBSERVE && $stepped->reason === Verdict::REASON_STEPPED
 			&& count($steppedReports) === 1 && $steppedReports[0][0] === Verdict::KIND_OBSERVE
 			&& ($steppedReports[0][2]['tags'] ?? null) === [Verdict::TAG_STEPPED] && ($steppedReports[0][2]['stepped'] ?? null) === $at
-			&& str_contains($steppedReports[0][1], 'shield rule 11 stepped back GET /')
+			&& str_contains($steppedReports[0][1], 'shield rule 11 stepped back POST /')
 			&& $entries($store) === [[11, $at]]
 			&& $later->outcome === Verdict::OBSERVE && $later->reason !== Verdict::REASON_STEPPED
 			&& count($laterReports) === 1 && ($laterReports[0][2]['stepped'] ?? null) === $at && isset($laterReports[0][2]['tags']) === false
 			&& $own->isBlock() && ($own->rule['id'] ?? null) === 11 && ($ownReports[0][0] ?? '') === Verdict::KIND_BLOCK && $entries($ownStore) === []
 			&& $lacks->isBlock() && $entries($lacksStore) === []
 			&& $crossSite->isBlock() && $entries($crossStore) === []
-			&& $headerless->isBlock()
+			&& $headerless->isBlock() && $link->isBlock() && $entries($linkStore) === []
 			&& $token->isBlock() && $entries($tokenStore) === [] && $unsaid->isBlock() && $entries($unsaidStore) === [];
 	}
 }
