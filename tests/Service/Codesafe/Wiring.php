@@ -82,9 +82,9 @@ class Wiring extends Test
 	 * whether a browser session proved the signed-in user — protected,
 	 * nothing in, true, false or no answer out, for an app's own
 	 * Plugins\Codesafe\Shield to answer — and answers nothing itself.
-	 * Falsify: answer true — a token client of every app that writes
-	 * Sec-Fetch-Site: same-origin switches a block the machine set off for
-	 * the site.
+	 * Falsify: answer true — a token client of every app passes as a person
+	 * a browser session proved when a step back is confirmed
+	 * (Kernel::stepBack()).
 	 */
 	public function theShieldPluginAsksSessionAndAnswersNothingItself(): bool
 	{

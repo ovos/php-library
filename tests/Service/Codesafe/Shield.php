@@ -17,6 +17,7 @@ use Ovos\Test;
 use Ovos\Test\Internal;
 
 use function apcu_enabled;
+use function array_fill;
 use function array_map;
 use function class_exists;
 use function count;
@@ -634,20 +635,20 @@ class Shield extends Test
 	/**
 	 * RULE: the plugin hands the kernel the app's answer of what the
 	 * signed-in user may do (can()), whether a browser session proved them
-	 * (session()) and the browser's Sec-Fetch-Site: a block the machine set
-	 * that names `edit_posts` lets through a signed-in user the app says
-	 * holds it and its session cookie proved, on a POST from the site's own
-	 * page — observed as stepped back, the report tagged, the step back
-	 * stored, and a later visitor only observed, the report naming the
-	 * decision. The plugin's own can() and session() answer nothing: that
-	 * user, one the app says lacks it, one a token signed in, one whose
-	 * session the app does not say, a request another site's page sent, and
-	 * a link on the site's own page (a GET: the plugin says nothing of a
-	 * nonce) are refused, nothing stored. Falsify: let the plugin's can() or
-	 * session() answer true, or build the Facts without them — every
-	 * signed-in user or token client switches the block off, or no one can.
+	 * (session()) and the browser's Sec-Fetch-Site, and names no browser
+	 * session (Facts::$who). A block the machine set that names `edit_posts`
+	 * refuses whoever sends a matching request: a signed-in user the app
+	 * says holds it and its session cookie proved, on a POST from the site's
+	 * own page, reported as a block; that user through the plugin's own can()
+	 * and session(), one the app says lacks it, one a token signed in, one
+	 * whose session the app does not say, a request another site's page
+	 * sent, one with no Sec-Fetch-Site and a link on the site's own page
+	 * alike. No offer and no step back is stored, and the kernel's
+	 * confirmation with the plugin's request answers false. Falsify: let a
+	 * request step the block back by itself — a token client that writes
+	 * Sec-Fetch-Site: same-origin switches the block off.
 	 */
-	public function thePluginsAnswerOfWhatTheUserMayDoStepsAMachinesBlockBack(): bool
+	public function thePluginsAnswersReachTheKernelAndAMatchingRequestIsRefusedWhoeverSendsIt(): bool
 	{
 		$at = 1789990000;
 		$vpatch = ['id' => 11, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => Ruleset::MODE_PROVEN,
@@ -731,31 +732,24 @@ class Shield extends Test
 			
 			return [$verdict, $this->reports, $subject, $facts];
 		};
-		[$stepped, $steppedReports, $store, $steppedFacts] = $judged($plugin(true, true), 'same-origin');
-		[$later, $laterReports] = $judged($plugin(false, null, true), 'same-origin', $store);
-		[$own, $ownReports, $ownStore] = $judged($plugin(true, null, true), 'same-origin');
-		[$lacks, , $lacksStore] = $judged($plugin(true, false), 'same-origin');
-		[$crossSite, , $crossStore] = $judged($plugin(true, true), 'cross-site');
-		[$headerless] = $judged($plugin(true, true), '');
-		// a link on the site's own page: the plugin hands the kernel no word on a nonce, so a GET steps nothing back
-		[$link, , $linkStore] = $judged($plugin(true, true), 'same-origin', null, 'GET');
-		[$token, , $tokenStore] = $judged($plugin(true, true, false, false), 'same-origin');
-		[$unsaid, , $unsaidStore] = $judged($plugin(true, true, false, null), 'same-origin');
-		$entries = static fn(Subject $subject): array => array_map(static fn(array $entry): array => [$entry['rule'], $entry['at']],
-			$subject->kernel()->store()->read()['stepped'] ?? []);
+		[$capable, $capableReports, $store, $capableFacts] = $judged($plugin(true, true), 'same-origin');
+		// the kernel's confirmation with the plugin's own request: it names no browser session the offer could be kept for
+		$confirmed = $store->kernel()->stepBack(11, $at, $capableFacts);
+		$refused = [];
+		$stores = [$store];
+		foreach([[$plugin(true, null, true), 'same-origin', 'POST'], [$plugin(true, false), 'same-origin', 'POST'], [$plugin(true, true), 'cross-site', 'POST'],
+			[$plugin(true, true), '', 'POST'], [$plugin(true, true), 'same-origin', 'GET'], [$plugin(true, true, false, false), 'same-origin', 'POST'],
+			[$plugin(true, true, false, null), 'same-origin', 'POST']] as [$one, $site, $method])
+		{
+			[$verdict, , $stores[]] = $judged($one, $site, null, $method);
+			$refused[] = $verdict->isBlock() && ($verdict->rule['id'] ?? null) === 11;
+		}
+		$kept = array_map(static fn(Subject $subject): array => [$subject->kernel()->store()->read()['stepped'] ?? null,
+			$subject->kernel()->store()->read()['offers'] ?? null], $stores);
 		
-		return $steppedFacts->headers['sec-fetch-site'] === 'same-origin' && $steppedFacts->session === true
-			&& $stepped->outcome === Verdict::OBSERVE && $stepped->reason === Verdict::REASON_STEPPED
-			&& count($steppedReports) === 1 && $steppedReports[0][0] === Verdict::KIND_OBSERVE
-			&& ($steppedReports[0][2]['tags'] ?? null) === [Verdict::TAG_STEPPED] && ($steppedReports[0][2]['stepped'] ?? null) === $at
-			&& str_contains($steppedReports[0][1], 'shield rule 11 stepped back POST /')
-			&& $entries($store) === [[11, $at]]
-			&& $later->outcome === Verdict::OBSERVE && $later->reason !== Verdict::REASON_STEPPED
-			&& count($laterReports) === 1 && ($laterReports[0][2]['stepped'] ?? null) === $at && isset($laterReports[0][2]['tags']) === false
-			&& $own->isBlock() && ($own->rule['id'] ?? null) === 11 && ($ownReports[0][0] ?? '') === Verdict::KIND_BLOCK && $entries($ownStore) === []
-			&& $lacks->isBlock() && $entries($lacksStore) === []
-			&& $crossSite->isBlock() && $entries($crossStore) === []
-			&& $headerless->isBlock() && $link->isBlock() && $entries($linkStore) === []
-			&& $token->isBlock() && $entries($tokenStore) === [] && $unsaid->isBlock() && $entries($unsaidStore) === [];
+		return $capableFacts->headers['sec-fetch-site'] === 'same-origin' && $capableFacts->session === true && $capableFacts->who === null
+			&& $capableFacts->can('edit_posts') === true && $capable->isBlock() && ($capable->rule['id'] ?? null) === 11
+			&& count($capableReports) === 1 && $capableReports[0][0] === Verdict::KIND_BLOCK && $confirmed === false
+			&& $refused === [true, true, true, true, true, true, true] && $kept === array_fill(0, 8, [[], []]);
 	}
 }

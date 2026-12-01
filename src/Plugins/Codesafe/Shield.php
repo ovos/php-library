@@ -143,10 +143,12 @@ class Shield extends Plugin
 	 * Whether the app proved the signed-in user by a browser session on this
 	 * request — its session cookie — rather than by a credential the client
 	 * sends itself (an API token, a password in a header), whose
-	 * Sec-Fetch-Site the client writes: a block the machine set steps back
-	 * for a user who holds its capability (can()) only where this is true.
-	 * null when the app cannot say, which steps nothing back. An app answers
-	 * it in its own Plugins\Codesafe\Shield, beside authed() and can()
+	 * Sec-Fetch-Site the client writes. A request never steps a block back
+	 * by itself; this is the word Kernel::stepBack() asks of a person who
+	 * confirms a step back on the app's own screen, with the capability the
+	 * block names (can()). null when the app cannot say, which confirms
+	 * nothing. An app answers it in its own Plugins\Codesafe\Shield, beside
+	 * authed() and can()
 	 */
 	protected function session(): ?bool
 	{

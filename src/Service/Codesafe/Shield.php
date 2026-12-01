@@ -408,8 +408,8 @@ class Shield
 	{
 		// the parsed bags a virtual patch reads; `can` only as the app answers it: an app's roles are not the
 		// capabilities a vpatch names unless the app says so, and without an answer a signed-in request to a
-		// `lacks:` rule observes and no block the machine set steps back; a block steps back only for a user a
-		// browser session proved ($session true), never for a token whose client writes Sec-Fetch-Site itself.
+		// `lacks:` rule observes. No browser session is named (Facts::$who): every match of a block refuses and
+		// keeps no offer; $session is the word a person confirming a step back gives (Kernel::stepBack()).
 		// Read with the kernel's modules, in whose words its rules were kept
 		return Facts::fromServer(
 			$_SERVER,
