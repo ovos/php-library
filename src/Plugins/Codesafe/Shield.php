@@ -29,7 +29,9 @@ use function max;
  *
  * It judges as soon as it is registered: `codesafe.shield` detect and enforce
  * are on unless set to no (see the Service). Who is signed in is read when
- * it runs (authed()): after the plugin that sets the app's user.
+ * it runs (authed()): after the plugin that sets the app's user; what that
+ * user may do only where the app answers can(), and whether a browser
+ * session proved them only where it answers session().
  * Inert on the CLI and whenever the Service says it is not enabled; fails
  * open on anything thrown — the shield may never be why a page does not
  * load.
@@ -97,12 +99,15 @@ class Shield extends Plugin
 		return $response;
 	}
 	
-	/** the request as the kernel reads it, signed in as authed() says */
+	/**
+	 * the request as the kernel reads it, signed in as authed() says, with what that user may do as can() says and
+	 * proved by a browser session as session() says
+	 */
 	protected function facts(
 		Service $shield,
 	): Facts
 	{
-		return $shield->facts($this->app, $this->authed());
+		return $shield->facts($this->app, $this->authed(), $this->can(...), $this->session());
 	}
 	
 	/**
@@ -116,6 +121,36 @@ class Shield extends Plugin
 	protected function authed(): ?bool
 	{
 		return Service::isAuthed($this->app);
+	}
+	
+	/**
+	 * Whether the signed-in user holds a capability, by the name codesafe
+	 * gives it on a rule: a block the machine set that names one lets such a
+	 * user through and only watches on this site from then on, and a
+	 * vpatch's `lacks:` asks it. null when the app cannot say, which never
+	 * counts as holding it: the block stands and the `lacks:` rule observes.
+	 * An app whose roles carry those names answers it in its own
+	 * Plugins\Codesafe\Shield, beside authed()
+	 */
+	protected function can(
+		string $capability,
+	): ?bool
+	{
+		return null;
+	}
+	
+	/**
+	 * Whether the app proved the signed-in user by a browser session on this
+	 * request — its session cookie — rather than by a credential the client
+	 * sends itself (an API token, a password in a header), whose
+	 * Sec-Fetch-Site the client writes: a block the machine set steps back
+	 * for a user who holds its capability (can()) only where this is true.
+	 * null when the app cannot say, which steps nothing back. An app answers
+	 * it in its own Plugins\Codesafe\Shield, beside authed() and can()
+	 */
+	protected function session(): ?bool
+	{
+		return null;
 	}
 	
 	/** where a match goes: the codesafe Sender's security channel, when the app runs one */

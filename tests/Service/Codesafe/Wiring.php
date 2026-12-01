@@ -6,12 +6,15 @@ namespace Tests\Service\Codesafe;
 use Ovos\Application;
 use Ovos\ArrayObject;
 use Ovos\Controller;
+use Ovos\Plugins\Codesafe\Shield;
 use Ovos\Service\Codesafe\Sender;
 use Ovos\Test;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
 use ReflectionMethod;
+use ReflectionNamedType;
 
+use function count;
 use function file_get_contents;
 use function is_a;
 use function preg_match_all;
@@ -48,6 +51,48 @@ class Wiring extends Test
 	public function aPluginListNamingCodesafeShieldGetsTheShield(): bool
 	{
 		return is_a(Controller::resolvePluginClass('Codesafe\\Shield'), 'Ovos\\Plugins\\Codesafe\\Shield', true);
+	}
+	
+	/**
+	 * RULE: beside authed(), the Shield plugin asks can() what the signed-in
+	 * user may do — protected, a capability's name in, true, false or no
+	 * answer out, for an app's own Plugins\Codesafe\Shield to answer — and
+	 * answers nothing itself, for any name. Falsify: answer true — every
+	 * signed-in user of every app lets a block the machine set through and
+	 * switches it off for the site.
+	 */
+	public function theShieldPluginAsksCanAndAnswersNothingItself(): bool
+	{
+		$can = new ReflectionMethod(Shield::class, 'can');
+		$type = $can->getReturnType();
+		$parameters = $can->getParameters();
+		$answers = [];
+		foreach(['edit_posts', 'manage_options', 'read', ''] as $capability)
+		{
+			$answers[] = $can->invoke(new Shield(), $capability);
+		}
+		
+		return $can->isProtected() && $type instanceof ReflectionNamedType && $type->getName() === 'bool' && $type->allowsNull()
+			&& count($parameters) === 1 && (string)$parameters[0]->getType() === 'string'
+			&& $answers === [null, null, null, null];
+	}
+	
+	/**
+	 * RULE: beside authed() and can(), the Shield plugin asks session()
+	 * whether a browser session proved the signed-in user — protected,
+	 * nothing in, true, false or no answer out, for an app's own
+	 * Plugins\Codesafe\Shield to answer — and answers nothing itself.
+	 * Falsify: answer true — a token client of every app that writes
+	 * Sec-Fetch-Site: same-origin switches a block the machine set off for
+	 * the site.
+	 */
+	public function theShieldPluginAsksSessionAndAnswersNothingItself(): bool
+	{
+		$session = new ReflectionMethod(Shield::class, 'session');
+		$type = $session->getReturnType();
+		
+		return $session->isProtected() && $type instanceof ReflectionNamedType && $type->getName() === 'bool' && $type->allowsNull()
+			&& $session->getParameters() === [] && $session->invoke(new Shield()) === null;
 	}
 	
 	/**

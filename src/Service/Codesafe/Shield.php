@@ -85,6 +85,9 @@ if(class_exists(Kernel::class, false) === false)
  * serves the threat addresses to be counted, never refused, since a
  * signed-in visitor behind a listed address could not be told apart.
  * Absent, the pull names neither, and codesafe serves them as before.
+ * What that user may do is the plugin's can(), unanswered unless an app
+ * says: only a user it answers true for, on a request the browser says
+ * came from the site itself, lets a block the machine set through.
  *
  * detect and enforce are on unless set to no (codesafe docs/plans/shield-auto-deploy.md
  * D8): a site is protected without anyone opting in, and codesafe — the
@@ -388,15 +391,25 @@ class Shield
 	/**
 	 * The request as the kernel reads it — the adapter reads the superglobals,
 	 * the kernel never does; signed in as $authed says (the plugin's authed()),
-	 * or without an answer as the app's Auth does (isAuthed())
+	 * or without an answer as the app's Auth does (isAuthed()); what that user
+	 * may do as $can answers (the plugin's can()), no answer without it;
+	 * whether a browser session proved that user as $session says (the
+	 * plugin's session()), no word without it. The headers ride along, the
+	 * browser's Sec-Fetch-Site among them
+	 *
+	 * @param ?callable(string): ?bool $can
 	 */
 	public function facts(
 		?Application $app = null,
 		?bool $authed = null,
+		?callable $can = null,
+		?bool $session = null,
 	): Facts
 	{
-		// the parsed bags a virtual patch reads; no `can`: an app's roles are not the
-		// capabilities a vpatch names, so a signed-in request to a `lacks:` rule observes.
+		// the parsed bags a virtual patch reads; `can` only as the app answers it: an app's roles are not the
+		// capabilities a vpatch names unless the app says so, and without an answer a signed-in request to a
+		// `lacks:` rule observes and no block the machine set steps back; a block steps back only for a user a
+		// browser session proved ($session true), never for a token whose client writes Sec-Fetch-Site itself.
 		// Read with the kernel's modules, in whose words its rules were kept
 		return Facts::fromServer(
 			$_SERVER,
@@ -411,8 +424,10 @@ class Shield
 			get: $_GET,
 			cookies: $_COOKIE,
 			files: $_FILES,
+			can: $can,
 			platforms: $this->platforms(),
 			options: $this->options(),
+			session: $session,
 		);
 	}
 	

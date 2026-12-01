@@ -630,4 +630,128 @@ class Shield extends Test
 		
 		return $signedIn === true && $signedOut === false && $unknown === false && $service === [true, false, false];
 	}
+	
+	/**
+	 * RULE: the plugin hands the kernel the app's answer of what the
+	 * signed-in user may do (can()), whether a browser session proved them
+	 * (session()) and the browser's Sec-Fetch-Site: a block the machine set
+	 * that names `edit_posts` lets through a signed-in user the app says
+	 * holds it and its session cookie proved, on a request from the site's
+	 * own page — observed as stepped back, the report tagged, the step back
+	 * stored, and a later visitor only observed, the report naming the
+	 * decision. The plugin's own can() and session() answer nothing: that
+	 * user, one the app says lacks it, one a token signed in, one whose
+	 * session the app does not say, and a request another site's page sent
+	 * are refused, nothing stored. Falsify: let the plugin's can() or
+	 * session() answer true, or build the Facts without them — every
+	 * signed-in user or token client switches the block off, or no one can.
+	 */
+	public function thePluginsAnswerOfWhatTheUserMayDoStepsAMachinesBlockBack(): bool
+	{
+		$at = 1789990000;
+		$vpatch = ['id' => 11, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => Ruleset::MODE_PROVEN,
+			'expires_at' => null, 'who' => 'anyone', 'trial' => ['at' => $at, 'can' => 'edit_posts'],
+			'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_settings']]];
+		$payload = ['contract' => Ruleset::CONTRACT, 'dialect' => Ruleset::DIALECT, 'project' => 'p', 'rules' => [$vpatch]];
+		// the plugin as the app builds it: signed in as $authed says, its can() and session() its own unless $can and $session answer for them
+		$plugin = static function(?bool $authed, ?bool $can = null, bool $own = false, ?bool $session = true): Plugin
+		{
+			$plugin = $own ? new class extends Plugin
+			{
+				public ?bool $authed = null;
+				
+				protected function authed(): ?bool
+				{
+					return $this->authed;
+				}
+			} : new class extends Plugin
+			{
+				public ?bool $authed = null;
+				
+				public ?bool $can = null;
+				
+				public ?bool $session = null;
+				
+				protected function authed(): ?bool
+				{
+					return $this->authed;
+				}
+				
+				protected function can(
+					string $capability,
+				): ?bool
+				{
+					return $capability === 'edit_posts' ? $this->can : false;
+				}
+				
+				protected function session(): ?bool
+				{
+					return $this->session;
+				}
+			};
+			$plugin->authed = $authed;
+			if($own === false)
+			{
+				$plugin->can = $can;
+				$plugin->session = $session;
+			}
+			
+			return $plugin;
+		};
+		// one request to the patched action through a plugin, on a store of its own unless one is given: the verdict, the reports, the store
+		$judged = function(Plugin $plugin, string $site, ?Subject $subject = null) use ($payload): array
+		{
+			$this->reports = [];
+			if($subject === null)
+			{
+				$subject = $this->subject(['detect' => true, 'enforce' => true], 'install-can-' . uniqid());
+				$subject->kernel()->store()->write(Ruleset::fromPayload($payload, time())->toRecord(Kernel::sealKey('test-key')));
+			}
+			$saved = [$_SERVER, $_GET, $_POST];
+			$_SERVER = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/?action=fx_settings', 'HTTP_USER_AGENT' => 'Mozilla/5.0', 'REMOTE_ADDR' => '203.0.113.9'] + $_SERVER;
+			// the browser's word on where the request came from, or none
+			unset($_SERVER['HTTP_SEC_FETCH_SITE']);
+			if($site !== '')
+			{
+				$_SERVER['HTTP_SEC_FETCH_SITE'] = $site;
+			}
+			$_GET = ['action' => 'fx_settings'];
+			$_POST = [];
+			try
+			{
+				$facts = (fn(): Facts => $this->facts($subject))->call($plugin);
+				$verdict = $subject->judge($facts);
+			}
+			finally
+			{
+				[$_SERVER, $_GET, $_POST] = $saved;
+			}
+			
+			return [$verdict, $this->reports, $subject, $facts];
+		};
+		[$stepped, $steppedReports, $store, $steppedFacts] = $judged($plugin(true, true), 'same-origin');
+		[$later, $laterReports] = $judged($plugin(false, null, true), 'same-origin', $store);
+		[$own, $ownReports, $ownStore] = $judged($plugin(true, null, true), 'same-origin');
+		[$lacks, , $lacksStore] = $judged($plugin(true, false), 'same-origin');
+		[$crossSite, , $crossStore] = $judged($plugin(true, true), 'cross-site');
+		[$headerless] = $judged($plugin(true, true), '');
+		[$token, , $tokenStore] = $judged($plugin(true, true, false, false), 'same-origin');
+		[$unsaid, , $unsaidStore] = $judged($plugin(true, true, false, null), 'same-origin');
+		$entries = static fn(Subject $subject): array => array_map(static fn(array $entry): array => [$entry['rule'], $entry['at']],
+			$subject->kernel()->store()->read()['stepped'] ?? []);
+		
+		return $steppedFacts->headers['sec-fetch-site'] === 'same-origin' && $steppedFacts->session === true
+			&& $stepped->outcome === Verdict::OBSERVE && $stepped->reason === Verdict::REASON_STEPPED
+			&& count($steppedReports) === 1 && $steppedReports[0][0] === Verdict::KIND_OBSERVE
+			&& ($steppedReports[0][2]['tags'] ?? null) === [Verdict::TAG_STEPPED] && ($steppedReports[0][2]['stepped'] ?? null) === $at
+			&& str_contains($steppedReports[0][1], 'shield rule 11 stepped back GET /')
+			&& $entries($store) === [[11, $at]]
+			&& $later->outcome === Verdict::OBSERVE && $later->reason !== Verdict::REASON_STEPPED
+			&& count($laterReports) === 1 && ($laterReports[0][2]['stepped'] ?? null) === $at && isset($laterReports[0][2]['tags']) === false
+			&& $own->isBlock() && ($own->rule['id'] ?? null) === 11 && ($ownReports[0][0] ?? '') === Verdict::KIND_BLOCK && $entries($ownStore) === []
+			&& $lacks->isBlock() && $entries($lacksStore) === []
+			&& $crossSite->isBlock() && $entries($crossStore) === []
+			&& $headerless->isBlock()
+			&& $token->isBlock() && $entries($tokenStore) === [] && $unsaid->isBlock() && $entries($unsaidStore) === [];
+	}
 }
