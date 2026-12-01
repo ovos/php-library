@@ -13,17 +13,22 @@ use RedisException;
 
 use function array_chunk;
 use function array_map;
+use function array_search;
 use function array_slice;
 use function count;
+use function hrtime;
 use function implode;
 use function in_array;
 use function is_array;
+use function is_int;
 use function is_string;
 use function max;
 use function mb_strtolower;
+use function min;
 use function preg_replace;
 use function sprintf;
 use function trim;
+use function usleep;
 
 /**
  * Redisearch
@@ -31,6 +36,10 @@ use function trim;
  * The invalidation reads its matches through a cursor (FT.AGGREGATE), whose
  * results MAXAGGREGATERESULTS bounds: keep it unlimited, its default
  * https://redis.io/docs/latest/develop/interact/search-and-query/basic-constructs/configuration-parameters/#maxaggregateresults
+ *
+ * A new index is handed out with its background scan over (see
+ * indexCreate()): within the scan FT.AGGREGATE can answer no rows for
+ * items written after the FT.CREATE, and an invalidation would leave them
  *
  * @author Marcin Gil <mg@ovos.at>
  */
@@ -55,7 +64,15 @@ class Redisearch extends TagIndex
 	 */
 	public const int REMOVE_BATCH = 1000;
 	
+	/**
+	 * The longest indexCreate() waits for the background scan of the index
+	 * it created, in ms (store option "index_scan_wait_ms"; 0: no wait)
+	 */
+	public const int INDEX_SCAN_WAIT_MS = 1000;
+	
 	protected int $invalidatePage = self::INVALIDATE_PAGE;
+	
+	protected int $indexScanWaitMs = self::INDEX_SCAN_WAIT_MS;
 	
 	#[Override]
 	public function setStoreOptions(
@@ -67,6 +84,10 @@ class Redisearch extends TagIndex
 		if(($page = $options->offsetGet('invalidate_page')) !== null)
 		{
 			$this->invalidatePage = max(1, (int)$page);
+		}
+		if(($wait = $options->offsetGet('index_scan_wait_ms')) !== null)
+		{
+			$this->indexScanWaitMs = max(0, (int)$wait);
 		}
 		
 		return $this;
@@ -434,6 +455,11 @@ class Redisearch extends TagIndex
 		return false;
 	}
 	
+	/**
+	 * Creates the index and waits for its background scan (see
+	 * awaitIndexScan()): the index it answers true for finds what is written
+	 * from now on
+	 */
 	public function indexCreate(
 		string $type,
 	): bool
@@ -446,7 +472,7 @@ class Redisearch extends TagIndex
 		try
 		{
 			// create index again
-			return $client->rawCommand('FT.CREATE', ...[
+			if($client->rawCommand('FT.CREATE', ...[
 				$type,
 				'ON',
 				'HASH',
@@ -456,7 +482,14 @@ class Redisearch extends TagIndex
 				'SCHEMA',
 				static::KEY_TAGS,
 				'TAG',
-			]) === static::STATUS_OK;
+			]) !== static::STATUS_OK)
+			{
+				return false;
+			}
+			
+			$this->awaitIndexScan($type);
+			
+			return true;
 		}
 		catch(RedisException $exception)
 		{
@@ -464,5 +497,77 @@ class Redisearch extends TagIndex
 		}
 		
 		return false;
+	}
+	
+	/**
+	 * Waits until the background scan of the index $type is over (FT.INFO
+	 * "indexing" 0), indexScanWaitMs at most. RediSearch scans the keyspace
+	 * for a new index on a thread of its own, and until that scan ends an
+	 * FT.AGGREGATE can answer no rows for items written after the FT.CREATE
+	 * (Redis 8.12 with its search worker threads; FT.SEARCH finds them): the
+	 * invalidation reads its matches that way and would remove nothing.
+	 * Polled every 1 ms at first, every 20 ms at most. Whether the scan is
+	 * over; the bound passed is logged - the scan goes on by itself, and an
+	 * invalidation within it can still miss items. A reply without
+	 * "indexing", none, or a connection that fails leaves nothing to wait on:
+	 * the index exists either way, and indexCreate() answers so
+	 */
+	protected function awaitIndexScan(
+		string $type,
+	): bool
+	{
+		if($this->indexScanWaitMs === 0
+			|| ($client = $this->getClient()) === null)
+		{
+			return false;
+		}
+		
+		$deadline = hrtime(true) + $this->indexScanWaitMs * 1000000;
+		$sleepUs = 1000;
+		
+		while(true)
+		{
+			try
+			{
+				$info = $client->rawCommand('FT.INFO', $type);
+			}
+			catch(RedisException $exception)
+			{
+				$this->log($exception);
+				
+				return false;
+			}
+			if(is_array($info) === false)
+			{
+				return false;
+			}
+			// RESP3 answers a map, RESP2 a flat list of names and values
+			$indexing = $info['indexing'] ?? null;
+			if($indexing === null
+				&& is_int($at = array_search('indexing', $info, true)))
+			{
+				$indexing = $info[$at + 1] ?? null;
+			}
+			if($indexing === null)
+			{
+				return false;
+			}
+			if((int)$indexing === 0)
+			{
+				return true;
+			}
+			if(hrtime(true) >= $deadline)
+			{
+				$this->log(sprintf('Redisearch: the background scan of the index "%s" is not over after %d ms',
+					$type,
+					$this->indexScanWaitMs,
+				));
+				
+				return false;
+			}
+			
+			usleep($sleepUs);
+			$sleepUs = min($sleepUs * 2, 20000);
+		}
 	}
 }

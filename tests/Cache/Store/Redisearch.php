@@ -20,10 +20,16 @@ use Ovos\Test\Cache\Store\TraitTagIndexMiss;
 use Ovos\Test\Cache\Store\TagIndexCounting;
 use Override;
 
+use function array_chunk;
+use function array_fill_keys;
 use function array_map;
+use function array_search;
+use function bin2hex;
 use function implode;
 use function is_array;
+use function is_int;
 use function preg_match;
+use function random_bytes;
 use function str_contains;
 
 /**
@@ -198,6 +204,65 @@ class Redisearch extends Test
 			// the stamp, then a removal per page of 100
 			&& $fcalls >= 1 + 4
 			&& $reads >= 3;
+	}
+	
+	/**
+	 * RULE: a new index is handed out with its background scan over (see
+	 * Store::indexCreate()) - within the scan an FT.AGGREGATE can answer no
+	 * rows for items written after the FT.CREATE, and an invalidation would
+	 * leave them. Keys of no index give the scan work to do, as a database in
+	 * use does (the store here waits longer than the default, so a slow server
+	 * decides nothing); a store told not to wait (index_scan_wait_ms: 0) still
+	 * creates its index
+	 */
+	public function aNewIndexIsReturnedWithItsScanOver(): bool
+	{
+		$client = $this->store->getClient();
+		$type = $this->store->getType();
+		$prefix = 'scan-wait:' . bin2hex(random_bytes(4)) . ':';
+		$keys = [];
+		for($i = 0; $i < 5000; $i++)
+		{
+			$keys[] = $prefix . $i;
+		}
+		$indexing = static function() use ($client, $type): ?int
+		{
+			$info = $client->rawCommand('FT.INFO', $type);
+			
+			return is_array($info) && is_int($at = array_search('indexing', $info, true))
+				? (int)$info[$at + 1]
+				: null;
+		};
+		
+		try
+		{
+			foreach(array_chunk($keys, 5000) as $chunk)
+			{
+				$client->mSet(array_fill_keys($chunk, 'x'));
+			}
+			
+			// first, so the index this rule leaves behind is one that was waited for
+			$unwaited = $this->getStore(Store::class, ['index_scan_wait_ms' => 0])
+				->indexRebuild();
+			$waiting = $this->getStore(Store::class, ['index_scan_wait_ms' => 30000]);
+			$over = true;
+			for($round = 0; $round < 5; $round++)
+			{
+				$over = $waiting->indexRebuild()
+					&& $indexing() === 0
+					&& $over;
+			}
+		}
+		finally
+		{
+			foreach(array_chunk($keys, 5000) as $chunk)
+			{
+				$client->unlink($chunk);
+			}
+		}
+		
+		return $over
+			&& $unwaited === true;
 	}
 	
 	/**
