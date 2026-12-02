@@ -37,9 +37,10 @@ use function usleep;
  * results MAXAGGREGATERESULTS bounds: keep it unlimited, its default
  * https://redis.io/docs/latest/develop/interact/search-and-query/basic-constructs/configuration-parameters/#maxaggregateresults
  *
- * A new index is handed out with its background scan over (see
- * indexCreate()): within the scan FT.AGGREGATE can answer no rows for
- * items written after the FT.CREATE, and an invalidation would leave them
+ * An invalidation searches an index whose background scan is over (see
+ * indexReady()): within the scan a search misses the items the scan has
+ * not reached yet, and FT.AGGREGATE can answer no rows for items written
+ * after the FT.CREATE - the invalidation would leave them
  *
  * @author Marcin Gil <mg@ovos.at>
  */
@@ -65,10 +66,16 @@ class Redisearch extends TagIndex
 	public const int REMOVE_BATCH = 1000;
 	
 	/**
-	 * The longest indexCreate() waits for the background scan of the index
-	 * it created, in ms (store option "index_scan_wait_ms"; 0: no wait)
+	 * The longest an invalidation waits for the background scan of its index,
+	 * in ms (store option "index_scan_wait_ms"; 0: no wait)
 	 */
-	public const int INDEX_SCAN_WAIT_MS = 1000;
+	public const int INDEX_SCAN_WAIT_MS = 5000;
+	
+	/**
+	 * The lock of the index (MemoLock): held by the process that creates it
+	 * or waits for its scan
+	 */
+	public const string TYPE_INDEX_LOCK = 'index-lock';
 	
 	protected int $invalidatePage = self::INVALIDATE_PAGE;
 	
@@ -205,17 +212,6 @@ class Redisearch extends TagIndex
 		
 		try
 		{
-			// check if the index exists
-			if($this->indexExists($type) === false)
-			{
-				// create the index
-				$this->indexCreate($type);
-				
-				// FT.SEARCH unlimited for a query on the index (the invalidation
-				// itself reads through FT.AGGREGATE)
-				$client->rawCommand('FT.CONFIG', 'SET', 'MAXSEARCHRESULTS', -1);
-			}
-			
 			$client->clearLastError();
 			
 			/**
@@ -230,11 +226,23 @@ class Redisearch extends TagIndex
 			;
 			
 			// the stamps first: they refuse a value computed for the items
-			// before this invalidation; the items found go, a soft one is
-			// marked
+			// before this invalidation - also while it waits for the index;
+			// the items found go, a soft one is marked
 			$this->stamp($tags);
 			
-			return $this->removeMatches($client, $type, $query, $hard);
+			// the index with its scan over: a search within the scan misses
+			// items. Not ready within the bound: what is found goes, and the
+			// invalidation answers false - it may have left items
+			if(($ready = $this->indexReady($type)) === false)
+			{
+				$this->log(sprintf('Redisearch: the index "%s" is not ready after %d ms (there is none, or its background scan runs), the invalidation may have left items',
+					$type,
+					$this->indexScanWaitMs,
+				));
+			}
+			
+			return $this->removeMatches($client, $type, $query, $hard)
+				&& $ready;
 		}
 		catch(RedisException $exception)
 		{
@@ -383,6 +391,12 @@ class Redisearch extends TagIndex
 		);
 	}
 	
+	/**
+	 * Drops the index with its items and creates it again. An invalidation
+	 * of another process that falls between the two creates the index itself
+	 * (see indexReady()), and the create here fails on it: the index is there
+	 * all the same, and that is what is answered
+	 */
 	public function indexRebuild(): bool
 	{
 		$type = $this->getType();
@@ -397,7 +411,8 @@ class Redisearch extends TagIndex
 			}
 			
 			// create index again
-			return $this->indexCreate($type);
+			return $this->indexCreate($type)
+				|| $this->indexScanOver($type) !== null;
 		}
 		catch(RedisException $exception)
 		{
@@ -456,9 +471,9 @@ class Redisearch extends TagIndex
 	}
 	
 	/**
-	 * Creates the index and waits for its background scan (see
-	 * awaitIndexScan()): the index it answers true for finds what is written
-	 * from now on
+	 * Creates the index. RediSearch scans the keyspace for it on a thread of
+	 * its own: the index exists at once, and finds everything once that scan
+	 * is over (see indexReady())
 	 */
 	public function indexCreate(
 		string $type,
@@ -472,7 +487,7 @@ class Redisearch extends TagIndex
 		try
 		{
 			// create index again
-			if($client->rawCommand('FT.CREATE', ...[
+			return $client->rawCommand('FT.CREATE', ...[
 				$type,
 				'ON',
 				'HASH',
@@ -482,14 +497,7 @@ class Redisearch extends TagIndex
 				'SCHEMA',
 				static::KEY_TAGS,
 				'TAG',
-			]) !== static::STATUS_OK)
-			{
-				return false;
-			}
-			
-			$this->awaitIndexScan($type);
-			
-			return true;
+			]) === static::STATUS_OK;
 		}
 		catch(RedisException $exception)
 		{
@@ -500,70 +508,205 @@ class Redisearch extends TagIndex
 	}
 	
 	/**
-	 * Waits until the background scan of the index $type is over (FT.INFO
-	 * "indexing" 0), indexScanWaitMs at most. RediSearch scans the keyspace
-	 * for a new index on a thread of its own, and until that scan ends an
-	 * FT.AGGREGATE can answer no rows for items written after the FT.CREATE
-	 * (Redis 8.12 with its search worker threads; FT.SEARCH finds them): the
-	 * invalidation reads its matches that way and would remove nothing.
-	 * Polled every 1 ms at first, every 20 ms at most. Whether the scan is
-	 * over; the bound passed is logged - the scan goes on by itself, and an
-	 * invalidation within it can still miss items. A reply without
-	 * "indexing", none, or a connection that fails leaves nothing to wait on:
-	 * the index exists either way, and indexCreate() answers so
+	 * The index $type for a search that must find every item: it exists and
+	 * its background scan is over. Until that scan ends a search misses the
+	 * items the scan has not reached (those written before the FT.CREATE:
+	 * of 2000, about 20 right after it on Redis 8.12), and FT.AGGREGATE can
+	 * answer no rows for items written after it.
+	 *
+	 * Ready, the common case: one round trip (FT.INFO). Otherwise under the
+	 * lock of the index (MemoLock): its holder creates the index when there
+	 * is none and polls until the scan is over, then releases the lock -
+	 * the release is published and wakes the processes waiting for it, which
+	 * look once and go on; one process creates and polls, and a holder that
+	 * died is replaced when its lock expires. Without a queue each process
+	 * polls by itself.
+	 *
+	 * Whether the index is ready - false when indexScanWaitMs passed first (a
+	 * request cannot wait for a scan of any length; the scan goes on by
+	 * itself). A process that waits for the lock looks at the bound each time
+	 * it wakes, and its waits are no longer than the bound, so it answers
+	 * within about twice the bound. A store told not to wait (0) creates a
+	 * missing index and answers true.
+	 *
+	 * The lock is one of the store's keys: a clear() of another process
+	 * removes it, and a second process may then create or poll as well - the
+	 * create that loses fails, and its index is waited for all the same
+	 *
+	 * @throws RedisException
 	 */
-	protected function awaitIndexScan(
+	protected function indexReady(
 		string $type,
 	): bool
 	{
-		if($this->indexScanWaitMs === 0
-			|| ($client = $this->getClient()) === null)
+		if(($over = $this->indexScanOver($type)) === true)
+		{
+			return true;
+		}
+		if($this->indexScanWaitMs === 0)
+		{
+			return $over !== null
+				|| $this->indexCreateUnlimited($type)
+				|| $this->indexScanOver($type) !== null;
+		}
+		
+		$deadline = hrtime(true) + $this->indexScanWaitMs * 1000000;
+		$lockId = $this->getType(static::TYPE_INDEX_LOCK);
+		$memoLock = $this->getMemoLock();
+		// the lock's TTL is also how long a wait for it lasts
+		$lockTtlMs = max(100, min($memoLock->getQueueLockTtlMs(), $this->indexScanWaitMs));
+		
+		return $memoLock->lockAndQueue(
+			$lockId,
+			// what a waiter looks for each time it wakes: the index ready
+			// (true), the bound passed (false), or neither yet (null)
+			fn(): ?bool => match(true)
+			{
+				$this->indexScanOver($type) === true => true,
+				hrtime(true) >= $deadline => false,
+				default => null,
+			},
+			function() use ($type, $deadline, $lockId, $lockTtlMs, $memoLock): bool
+			{
+				try
+				{
+					if($this->indexScanOver($type) === null)
+					{
+						// lost to another process (no queue): its index is waited for
+						$this->indexCreateUnlimited($type);
+					}
+					
+					return $this->awaitIndexScan($type, $deadline, $lockId, $lockTtlMs);
+				}
+				finally
+				{
+					// tells the waiters
+					$memoLock->releaseActiveLock($lockId);
+				}
+			},
+			null,
+			$lockTtlMs,
+		) === true;
+	}
+	
+	/**
+	 * Creates the index for an invalidation, and lifts the bound of
+	 * FT.SEARCH for a query on the index (the invalidation itself reads
+	 * through FT.AGGREGATE)
+	 *
+	 * @throws RedisException
+	 */
+	protected function indexCreateUnlimited(
+		string $type,
+	): bool
+	{
+		if($this->indexCreate($type) === false)
 		{
 			return false;
 		}
 		
-		$deadline = hrtime(true) + $this->indexScanWaitMs * 1000000;
+		$this->getClient()
+			?->rawCommand('FT.CONFIG', 'SET', 'MAXSEARCHRESULTS', -1);
+		
+		return true;
+	}
+	
+	/**
+	 * The background scan of the index $type: null - there is no such index,
+	 * false - the scan runs (FT.INFO "indexing" 1), true - it is over, or the
+	 * reply does not say. One round trip for an index that exists; an error
+	 * reply is read against the list of indices, as its wording for a missing
+	 * index differs between versions
+	 *
+	 * @throws RedisException
+	 */
+	protected function indexScanOver(
+		string $type,
+	): ?bool
+	{
+		if(($client = $this->getClient()) === null)
+		{
+			return null;
+		}
+		
+		$info = $error = null;
+		try
+		{
+			$info = $client->rawCommand('FT.INFO', $type);
+		}
+		catch(RedisException $exception)
+		{
+			$error = $exception;
+		}
+		if(is_array($info) === false)
+		{
+			$indices = $client->rawCommand('FT._LIST');
+			if(is_array($indices) === false
+				|| in_array($type, $indices, true) === false)
+			{
+				return null;
+			}
+			if($error !== null)
+			{
+				throw $error;
+			}
+			// listed, and FT.INFO answered an error: nothing to wait on
+			$this->log(sprintf('Redisearch: FT.INFO of the index "%s" failed: %s',
+				$type,
+				$client->getLastError() ?? 'no reply',
+			));
+			
+			return true;
+		}
+		
+		// RESP3 answers a map, RESP2 a flat list of names and values
+		$indexing = $info['indexing'] ?? null;
+		if($indexing === null
+			&& is_int($at = array_search('indexing', $info, true)))
+		{
+			$indexing = $info[$at + 1] ?? null;
+		}
+		
+		return $indexing === null
+			|| (int)$indexing === 0;
+	}
+	
+	/**
+	 * Polls until the background scan of the index $type is over, or
+	 * $deadline (hrtime) passed: every 1 ms at first, every 20 ms at most,
+	 * renewing the lock $lockId this process holds meanwhile (taken for
+	 * $lockTtlMs), so that it outlives a long scan. Whether the scan is over;
+	 * an index that vanished (dropped by a clear()) is not
+	 *
+	 * @throws RedisException
+	 */
+	protected function awaitIndexScan(
+		string $type,
+		int|float $deadline,
+		string $lockId,
+		int $lockTtlMs,
+	): bool
+	{
+		$memoLock = $this->getMemoLock();
+		// a renewal gives the lock the MemoLock's own TTL, never less
+		$renewNs = $lockTtlMs * 1000000 / 3;
+		$renewedAt = hrtime(true);
 		$sleepUs = 1000;
 		
 		while(true)
 		{
-			try
+			if(($over = $this->indexScanOver($type)) !== false)
 			{
-				$info = $client->rawCommand('FT.INFO', $type);
+				return $over === true;
 			}
-			catch(RedisException $exception)
-			{
-				$this->log($exception);
-				
-				return false;
-			}
-			if(is_array($info) === false)
+			if(($now = hrtime(true)) >= $deadline)
 			{
 				return false;
 			}
-			// RESP3 answers a map, RESP2 a flat list of names and values
-			$indexing = $info['indexing'] ?? null;
-			if($indexing === null
-				&& is_int($at = array_search('indexing', $info, true)))
+			if($now - $renewedAt >= $renewNs)
 			{
-				$indexing = $info[$at + 1] ?? null;
-			}
-			if($indexing === null)
-			{
-				return false;
-			}
-			if((int)$indexing === 0)
-			{
-				return true;
-			}
-			if(hrtime(true) >= $deadline)
-			{
-				$this->log(sprintf('Redisearch: the background scan of the index "%s" is not over after %d ms',
-					$type,
-					$this->indexScanWaitMs,
-				));
-				
-				return false;
+				$memoLock->renewLock($lockId);
+				$renewedAt = $now;
 			}
 			
 			usleep($sleepUs);

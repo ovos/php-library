@@ -19,15 +19,14 @@ use Ovos\Test\Cache\Store\TraitRedis;
 use Ovos\Test\Cache\Store\TraitTagIndexMiss;
 use Ovos\Test\Cache\Store\TagIndexCounting;
 use Override;
+use RedisException;
 
-use function array_chunk;
 use function array_fill_keys;
 use function array_map;
-use function array_search;
 use function bin2hex;
+use function hrtime;
 use function implode;
 use function is_array;
-use function is_int;
 use function preg_match;
 use function random_bytes;
 use function str_contains;
@@ -207,62 +206,172 @@ class Redisearch extends Test
 	}
 	
 	/**
-	 * RULE: a new index is handed out with its background scan over (see
-	 * Store::indexCreate()) - within the scan an FT.AGGREGATE can answer no
-	 * rows for items written after the FT.CREATE, and an invalidation would
-	 * leave them. Keys of no index give the scan work to do, as a database in
-	 * use does (the store here waits longer than the default, so a slow server
-	 * decides nothing); a store told not to wait (index_scan_wait_ms: 0) still
-	 * creates its index
+	 * RULE: an invalidation finds the items written before its index
+	 * existed. RediSearch fills a new index by a background scan of the
+	 * keyspace, and a search within that scan misses what the scan has not
+	 * reached (of 2000 items about 20 were found right after the create):
+	 * the invalidation waits for the scan (see Store::indexReady()). The
+	 * index is dropped without its items, as on a cache filled before its
+	 * first invalidation; keys of no index give the scan more to walk
 	 */
-	public function aNewIndexIsReturnedWithItsScanOver(): bool
+	public function anInvalidationFindsTheItemsWrittenBeforeItsIndex(): bool
 	{
-		$client = $this->store->getClient();
-		$type = $this->store->getType();
-		$prefix = 'scan-wait:' . bin2hex(random_bytes(4)) . ':';
-		$keys = [];
-		for($i = 0; $i < 5000; $i++)
-		{
-			$keys[] = $prefix . $i;
-		}
-		$indexing = static function() use ($client, $type): ?int
-		{
-			$info = $client->rawCommand('FT.INFO', $type);
-			
-			return is_array($info) && is_int($at = array_search('indexing', $info, true))
-				? (int)$info[$at + 1]
-				: null;
-		};
+		$store = $this->getStore(Store::class, ['index_scan_wait_ms' => 30000]);
+		$tag = 'beforeindextag';
+		$strays = $this->itemsWithoutIndex($store, 'before-index-', $tag);
 		
 		try
 		{
-			foreach(array_chunk($keys, 5000) as $chunk)
-			{
-				$client->mSet(array_fill_keys($chunk, 'x'));
-			}
-			
-			// first, so the index this rule leaves behind is one that was waited for
-			$unwaited = $this->getStore(Store::class, ['index_scan_wait_ms' => 0])
-				->indexRebuild();
-			$waiting = $this->getStore(Store::class, ['index_scan_wait_ms' => 30000]);
-			$over = true;
-			for($round = 0; $round < 5; $round++)
-			{
-				$over = $waiting->indexRebuild()
-					&& $indexing() === 0
-					&& $over;
-			}
+			$invalidated = $store->invalidateTags([$tag]);
 		}
 		finally
 		{
-			foreach(array_chunk($keys, 5000) as $chunk)
-			{
-				$client->unlink($chunk);
-			}
+			$store->getClient()->unlink($strays);
 		}
 		
-		return $over
-			&& $unwaited === true;
+		return $invalidated === true
+			&& $this->itemsTagged($store, $tag) === 0
+			&& $store->get('before-index-0', queue: false) === null
+			&& $store->get('before-index-999', queue: false) === null;
+	}
+	
+	/**
+	 * RULE: an invalidation whose index is not ready within its bound
+	 * (index_scan_wait_ms) answers false - a request cannot wait for a scan
+	 * of any length - and has removed what it found. The store here sees a
+	 * scan that never ends
+	 */
+	public function anInvalidationWithinTheScanAnswersFalse(): bool
+	{
+		$scanning = new class(...$this->storeArguments(['index_scan_wait_ms' => 50])) extends Store
+		{
+			#[Override]
+			protected function indexScanOver(
+				string $type,
+			): ?bool
+			{
+				return false;
+			}
+		};
+		$tag = 'shortboundtag';
+		$this->store->set('short-bound', 'test', 60, [$tag]);
+		
+		$start = hrtime(true);
+		$invalidated = $scanning->invalidateTags([$tag]);
+		$waitedMs = (hrtime(true) - $start) / 1000000;
+		
+		return $invalidated === false
+			&& $this->store->get('short-bound', queue: false) === null
+			// the bound, and not much more
+			&& $waitedMs >= 50
+			&& $waitedMs < 2000;
+	}
+	
+	/**
+	 * RULE: a store told not to wait (index_scan_wait_ms: 0) still creates
+	 * the index its invalidation needs, and answers true
+	 */
+	public function aStoreToldNotToWaitStillCreatesItsIndex(): bool
+	{
+		$store = $this->getStore(Store::class, ['index_scan_wait_ms' => 0]);
+		$store->getClient()
+			->rawCommand('FT.DROPINDEX', $store->getType());
+		
+		return $store->indexExists($store->getType()) === false
+			&& $store->invalidateTags(['nowaittag']) === true
+			&& $store->indexExists($store->getType()) === true;
+	}
+	
+	/**
+	 * RULE: one process makes the index ready and the others wait for it
+	 * (the lock of the index, a MemoLock). Another process holds the lock
+	 * here and never releases it, as one that died: the invalidation waits
+	 * until the lock expired, takes it, creates the index and removes every
+	 * item
+	 */
+	public function anInvalidationWaitsForTheLockOfTheIndex(): bool
+	{
+		$store = $this->getStore(Store::class, ['index_scan_wait_ms' => 30000]);
+		$tag = 'indexlocktag';
+		$strays = $this->itemsWithoutIndex($store, 'index-lock-', $tag);
+		$queues = $store->getMemoLock()->isQueueEnabled();
+		
+		try
+		{
+			$held = $this->getStore(Store::class)
+				->getMemoLock()
+				->tryLock($store->getType(Store::TYPE_INDEX_LOCK), 300);
+			$start = hrtime(true);
+			$invalidated = $store->invalidateTags([$tag]);
+			$waitedMs = (hrtime(true) - $start) / 1000000;
+		}
+		finally
+		{
+			$store->getClient()->unlink($strays);
+		}
+		
+		return $held === true
+			&& $invalidated === true
+			&& $this->itemsTagged($store, $tag) === 0
+			// without a queue nobody waits for a lock: each process polls
+			&& ($queues === false || $waitedMs >= 250);
+	}
+	
+	/**
+	 * 1000 items tagged $tag and 5000 keys of no index, then the index
+	 * dropped without its items: the state of a cache filled before its
+	 * first invalidation. The keys of no index, for the caller to unlink
+	 *
+	 * @return list<string>
+	 */
+	protected function itemsWithoutIndex(
+		Store $store,
+		string $key,
+		string $tag,
+	): array
+	{
+		for($i = 0; $i < 1000; $i++)
+		{
+			$store->set($key . $i, 'test', 60, [$tag]);
+		}
+		$prefix = 'no-index:' . bin2hex(random_bytes(4)) . ':';
+		$strays = [];
+		for($i = 0; $i < 5000; $i++)
+		{
+			$strays[] = $prefix . $i;
+		}
+		$client = $store->getClient();
+		try
+		{
+			$client->mSet(array_fill_keys($strays, 'x'));
+			// the index only: no DD, the items stay
+			$client->rawCommand('FT.DROPINDEX', $store->getType());
+		}
+		catch(RedisException $exception)
+		{
+			// the caller never gets them to unlink
+			$client->unlink($strays);
+			
+			throw $exception;
+		}
+		
+		return $strays;
+	}
+	
+	/**
+	 * The items the index knows under $tag
+	 */
+	protected function itemsTagged(
+		Store $store,
+		string $tag,
+	): ?int
+	{
+		$found = $store->getClient()
+			->rawCommand('FT.SEARCH', $store->getType(), '@tags:{' . $tag . '}', 'NOCONTENT', 'LIMIT', 0, 0);
+		
+		return is_array($found)
+			? (int)$found[0]
+			: null;
 	}
 	
 	/**
@@ -410,8 +519,8 @@ class Redisearch extends Test
 	{
 		// the wipe leaves a fresh, empty index (clear() rebuilds it), so the
 		// next rule's items are indexed as they are written - dropped, the
-		// rule's first invalidation would create it and search before
-		// RediSearch's background scan reached the items written before it
+		// rule's first invalidation would create it and wait for RediSearch's
+		// background scan to reach the items written before it
 		$this->store->clear();
 		// a fresh store for the next rule: this one remembers its misses
 		// (the invalidation guard - see KeyValue::rememberMiss())
