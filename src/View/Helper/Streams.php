@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Ovos\View\Helper;
 
+use Ovos\Application;
 use Ovos\ArrayObject;
 use Ovos\Container\Inject;
 use Ovos\Service\Streams as Service;
@@ -22,7 +23,7 @@ class Streams extends Helper
 	
 	public function __construct(
 		#[Inject(Service::SYMBOL)] ?Service $streamsService,
-		#[Inject('config')]
+		#[Inject(Application::CONTAINER_KEY_CONFIG)]
 		ArrayObject $config,
 	)
 	{

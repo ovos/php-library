@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Ovos\Service;
 
+use Ovos\Application;
 use Ovos\ArrayObject;
 use Ovos\Connections;
 use Ovos\Console;
@@ -78,7 +79,7 @@ class Profiler extends Service
 	 */
 	public const int CLI_MAXLEN_DEFAULT = 1000;
 	
-	#[Inject('config')]
+	#[Inject(Application::CONTAINER_KEY_CONFIG)]
 	#[InjectArrayObject('system', 'profilers')]
 	protected ?ArrayObject $profilers = null;
 	

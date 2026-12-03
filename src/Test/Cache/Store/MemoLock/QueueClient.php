@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Ovos\Test\Cache\Store\MemoLock;
 
 use Closure;
+use Ovos\Application;
 use Ovos\ArrayObject;
 use Ovos\Cache\Store\KeyValue;
 use Ovos\Cache\Store\KeyValue\Redis as KeyValueRedis;
@@ -71,7 +72,7 @@ abstract class QueueClient extends Controller\Cli
 	 */
 	public const string MODE_MANUAL = 'manual';
 	
-	#[Inject('config')]
+	#[Inject(Application::CONTAINER_KEY_CONFIG)]
 	protected ArrayObject $config;
 	
 	protected ?KeyValueRedis $store = null;

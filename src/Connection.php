@@ -27,7 +27,7 @@ abstract class Connection
 	#[Inject(Logger::SYMBOL)]
 	protected ?Logger $logger = null;
 	
-	#[Inject('config')]
+	#[Inject(Application::CONTAINER_KEY_CONFIG)]
 	#[InjectArrayObject('system', 'profilers')]
 	protected ?ArrayObject $profilers = null;
 	

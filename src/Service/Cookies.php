@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Ovos\Service;
 
+use Ovos\Application;
 use Ovos\ArrayObject;
 use Ovos\Client;
 use Ovos\Container\Inject;
@@ -31,7 +32,7 @@ class Cookies extends Service
 	protected ?string $prefix = null;
 	
 	public function __construct(
-		#[Inject('config')] ArrayObject $config,
+		#[Inject(Application::CONTAINER_KEY_CONFIG)] ArrayObject $config,
 	)
 	{
 		$this->config = $config;

@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Ovos\Service;
 
+use Ovos\Application;
 use Ovos\ArrayObject;
 use Ovos\Container\Inject;
 use Ovos\Container\ArrayObject as InjectArrayObject;
@@ -21,7 +22,7 @@ class Benchmark extends Service
 	
 	public const string TOTAL = 'total';
 	
-	#[Inject('config')]
+	#[Inject(Application::CONTAINER_KEY_CONFIG)]
 	#[InjectArrayObject('system', 'profilers')]
 	protected ?ArrayObject $profilers = null;
 	

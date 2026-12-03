@@ -105,7 +105,7 @@ class Logger extends Service implements Writer
 	
 	protected string $file = 'events';
 	
-	#[Inject('config')]
+	#[Inject(Application::CONTAINER_KEY_CONFIG)]
 	#[InjectArrayObject('logger')]
 	protected ?ArrayObject $config = null;
 	

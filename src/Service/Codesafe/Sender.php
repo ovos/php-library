@@ -412,7 +412,7 @@ class Sender extends Service
 	}
 	
 	public function __construct(
-		#[Inject('config')]
+		#[Inject(Application::CONTAINER_KEY_CONFIG)]
 		#[InjectArrayObject(self::CONFIG)]
 		?ArrayObject $config,
 	)

@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Ovos\Service;
 
+use Ovos\Application;
 use Ovos\Container\Inject;
 use Ovos\Container\ArrayObject as InjectArrayObject;
 use Ovos\Service;
@@ -29,7 +30,7 @@ class Streams extends Service
 	protected array $requests = [];
 	
 	public function __construct(
-		#[Inject('config')]
+		#[Inject(Application::CONTAINER_KEY_CONFIG)]
 		#[InjectArrayObject('streams')]
 		ArrayObject $config,
 	)

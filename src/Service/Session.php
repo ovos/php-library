@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Ovos\Service;
 
+use Ovos\Application;
 use Ovos\Exception\MissingException\MissingConfigException;
 use Ovos\Service;
 use Ovos\ArrayObject;
@@ -170,7 +171,7 @@ class Session extends Service
 	protected ?RedisJson $transientJsonHandler = null;
 	
 	public function __construct(
-		#[Inject('config')] ArrayObject $config,
+		#[Inject(Application::CONTAINER_KEY_CONFIG)] ArrayObject $config,
 	)
 	{
 		$this->config = $config;

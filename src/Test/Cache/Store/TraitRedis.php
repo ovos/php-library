@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Ovos\Test\Cache\Store;
 
+use Ovos\Application;
 use Ovos\ArrayObject;
 use Ovos\Cache\MemoLock\Redis as RedisMemoLock;
 use Ovos\Cache\Store\KeyValue\Redis as KeyValueRedis;
@@ -23,7 +24,7 @@ use function json_encode;
  */
 trait TraitRedis
 {
-	#[Inject('config')]
+	#[Inject(Application::CONTAINER_KEY_CONFIG)]
 	#[InjectArrayObject('cache')]
 	protected ArrayObject $cacheConfig;
 	

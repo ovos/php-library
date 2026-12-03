@@ -18,7 +18,7 @@ class Connections
 	#[Inject]
 	protected Container $container;
 	
-	#[Inject('config')]
+	#[Inject(Application::CONTAINER_KEY_CONFIG)]
 	#[InjectArrayObject('connections')]
 	protected ArrayObject $config;
 	
