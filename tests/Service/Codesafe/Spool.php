@@ -179,7 +179,8 @@ class Spool extends Test
 	/**
 	 * RULE: a retryable answer keeps the batch and backs off; while backing
 	 * off a batch is kept without a post; a 2xx takes one kept batch along
-	 * (re-kept when it fails again); a final answer drops the batch
+	 * (re-kept when it fails again); a 4xx drops the batch; an answer lost
+	 * after the batch went out counts as delivered and holds the posts back
 	 */
 	public function aBatchCodesafeDidNotTakeIsPostedLater(): bool
 	{
@@ -209,21 +210,153 @@ class Spool extends Test
 		$sender->sendOne('four');
 		$refusedAgain = [$sender->posted, $spool->size(), $spool->backingOff(), $spool->take()];
 		
-		// final answers drop: a 400, and a timeout after the batch went out —
-		// and take nothing kept along: only a 2xx says codesafe is taking
+		// a 400 drops the batch and takes nothing kept along: only a 2xx says codesafe is taking
 		$spool->clear();
 		$spool->keep('kept');
 		$final = $this->sender([[400, true]]);
 		$final->sendOne('five');
+		$refused = [$final->posted, $spool->size(), $spool->backingOff()];
+		
+		// a timeout after the batch went out: never sent twice, nothing taken along, and the posts back off
 		$lost = $this->sender([[0, true]]);
 		$lost->sendOne('six');
-		$dropped = [$final->posted, $lost->posted, $spool->size(), $spool->backingOff()];
+		$delivered = [$lost->posted, $spool->size(), $spool->backingOff(), $spool->take()];
 		
 		return $afterRefusal === [['one'], 1, true]
 			&& $whileBackingOff === [[], 2]
 			&& $recovered === [['three', 'one'], 1]
 			&& $refusedAgain === [['four', 'two'], 1, true, 'two']
-			&& $dropped === [['five'], ['six'], 1, false];
+			&& $refused === [['five'], 1, false]
+			&& $delivered === [['six'], 1, true, 'kept'];
+	}
+	
+	/**
+	 * RULE: nothing left the box, or codesafe said later (429, 502, 503,
+	 * 504): the batch is kept behind the older ones, the posts back off, the
+	 * flush posts nothing more and no kept batch is taken along
+	 */
+	public function aBatchCertainlyNotTakenIsKept(): bool
+	{
+		$spool = new CodesafeSpool(self::PREFIX);
+		foreach([[0, false], [429, true], [502, true], [503, true], [504, true]] as $answer)
+		{
+			$spool->clear();
+			$spool->keep('old');
+			$sender = $this->sender([$answer]);
+			$sender->sendOne('own');
+			$seen = [$sender->posted, $sender->holds(), $spool->backingOff(), $spool->size(), $spool->take(), $spool->take()];
+			if($seen !== [['own'], true, true, 2, 'old', 'own'])
+			{
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	/**
+	 * RULE: a 2xx is taken: the oldest kept batch follows alone, byte for
+	 * byte, once a flush, and nothing backs off
+	 */
+	public function aTakenBatchTakesOneKeptBatchAlong(): bool
+	{
+		$spool = new CodesafeSpool(self::PREFIX);
+		foreach([200, 202, 204] as $status)
+		{
+			$spool->clear();
+			$spool->keep('old one');
+			$spool->keep('old two');
+			$sender = $this->sender([[$status, true], [202, true], [202, true], [202, true]]);
+			$sender->sendOne('own one');
+			$sender->sendOne('own two');
+			$seen = [$sender->posted, $sender->holds(), $spool->backingOff(), $spool->size(), $spool->take()];
+			if($seen !== [['own one', 'old one', 'own two'], false, false, 1, 'old two'])
+			{
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	/**
+	 * RULE: a 4xx is final: the batch is dropped, never posted again, takes
+	 * no kept batch along, and the posts go on without backing off
+	 */
+	public function aRefusalForGoodIsDroppedAndHoldsNothingBack(): bool
+	{
+		$spool = new CodesafeSpool(self::PREFIX);
+		foreach([400, 401, 404, 413, 422, 499] as $status)
+		{
+			$spool->clear();
+			$spool->keep('old');
+			$sender = $this->sender([[$status, true]]);
+			$sender->sendOne('own');
+			$seen = [$sender->posted, $sender->holds(), $spool->backingOff(), $spool->size(), $spool->take()];
+			if($seen !== [['own'], false, false, 1, 'old'])
+			{
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	/**
+	 * RULE: any other answer (lost after the batch went out, a 5xx other
+	 * than 502/503/504, a 3xx) leaves it unknown whether codesafe stored the
+	 * batch: counted as delivered, never posted again, no kept batch taken
+	 * along, the flush posts nothing more and the posts back off
+	 */
+	public function anUnknownOutcomeCountsAsDeliveredAndBacksOff(): bool
+	{
+		$spool = new CodesafeSpool(self::PREFIX);
+		foreach([[0, true], [500, true], [501, true], [505, true], [301, true], [302, true]] as $answer)
+		{
+			$spool->clear();
+			$spool->keep('old');
+			$sender = $this->sender([$answer]);
+			$sender->sendOne('own');
+			$seen = [$sender->posted, $sender->holds(), $spool->backingOff(), $spool->size(), $spool->take()];
+			if($seen !== [['own'], true, true, 1, 'old'])
+			{
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	/**
+	 * RULE: the kept batch that follows a 2xx meets the same rule: certainly
+	 * not taken, it is kept again and the posts back off; a 4xx drops it;
+	 * any other answer drops it and the posts back off
+	 */
+	public function aKeptBatchThatFollowsMeetsTheSameRule(): bool
+	{
+		$spool = new CodesafeSpool(self::PREFIX);
+		// [the kept batch's answer, kept after, backing off after]
+		$cases = [
+			[[0, false], 1, true],
+			[[503, true], 1, true],
+			[[400, true], 0, false],
+			[[0, true], 0, true],
+			[[500, true], 0, true],
+		];
+		foreach($cases as [$answer, $size, $backingOff])
+		{
+			$spool->clear();
+			$spool->keep('old');
+			$sender = $this->sender([[202, true], $answer]);
+			$sender->sendOne('own');
+			$seen = [$sender->posted, $spool->size(), $spool->backingOff(), $spool->take()];
+			if($seen !== [['own', 'old'], $size, $backingOff, $size === 1 ? 'old' : null])
+			{
+				return false;
+			}
+		}
+		
+		return true;
 	}
 	
 	/**
@@ -304,6 +437,12 @@ class Spool extends Test
 			): void
 			{
 				$this->send($json);
+			}
+			
+			/** whether this flush posts nothing more */
+			public function holds(): bool
+			{
+				return $this->holding;
 			}
 			
 			protected function spool(): ?CodesafeSpool
