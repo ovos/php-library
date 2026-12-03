@@ -5,6 +5,7 @@ namespace Ovos\Connection;
 
 use Ovos\ArrayObject;
 use Ovos\Connection;
+use Ovos\Exception\InvalidException\InvalidConfigException;
 use Ovos\Pdo\Profiler\Collector;
 use Ovos\Pdo\Profiler\Pdo as ProfilerPdo;
 use Ovos\Pdo\Profiler\PdoStatement;
@@ -13,6 +14,7 @@ use PDO;
 use PDOException;
 
 use function ini_set;
+use function preg_match;
 use function sprintf;
 
 /**
@@ -27,6 +29,18 @@ class Mysql extends Connection
 	 * `connect_timeout` overrides it) — PDO's own default is 30
 	 */
 	protected const int CONNECT_TIMEOUT = 5;
+	
+	/**
+	 * The connection's character set (config `charset` overrides it;
+	 * `utf8` keeps MySQL's 3-byte utf8mb3, which has no 4-byte characters)
+	 */
+	protected const string CHARSET = 'utf8mb4';
+	
+	/**
+	 * What a configured charset may look like: a name, nothing that could end
+	 * the DSN's key and start another
+	 */
+	protected const string CHARSET_PATTERN = '/^[a-z0-9_]+$/D';
 	
 	protected ArrayObject $config;
 	
@@ -43,15 +57,7 @@ class Mysql extends Connection
 	 */
 	public function connect(): bool
 	{
-		$dsn = sprintf(
-			'mysql:dbname=%s;host=%s;charset=utf8',
-			$this->config->database,
-			$this->config->host,
-		);
-		if(isset($this->config->port))
-		{
-			$dsn.= ';port=' . (int)$this->config->port;
-		}
+		$dsn = $this->getDsn();
 		
 		$options = [
 			PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_OBJ,
@@ -105,6 +111,33 @@ class Mysql extends Connection
 		}
 		
 		return true;
+	}
+	
+	/**
+	 * The PDO DSN from the config
+	 *
+	 * @throws InvalidConfigException a `charset` that is no plain name
+	 */
+	protected function getDsn(): string
+	{
+		$charset = (string)($this->config->charset ?? static::CHARSET);
+		if(preg_match(static::CHARSET_PATTERN, $charset) !== 1)
+		{
+			throw new InvalidConfigException('The MySQL connection\'s "charset" must be a character set name (a-z, 0-9, _).');
+		}
+		
+		$dsn = sprintf(
+			'mysql:dbname=%s;host=%s;charset=%s',
+			$this->config->database,
+			$this->config->host,
+			$charset,
+		);
+		if(isset($this->config->port))
+		{
+			$dsn.= ';port=' . (int)$this->config->port;
+		}
+		
+		return $dsn;
 	}
 	
 	public function disconnect(): bool
