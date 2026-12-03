@@ -147,6 +147,16 @@ is constant no matter how many items match.
   miss of its own) is re-indexed the same way and can be removed by the
   walk: an over-invalidation, safe (the next read recomputes), as in the
   tag-hash store's walk.
+- A new index (the first invalidation, after `clear()`) is filled by a
+  background scan of the keyspace, and a search within the scan misses
+  items: `invalidateTags()` searches once the scan is over. Over HTTP under
+  FastCGI it does not hold the response for that: it stamps the tags,
+  removes what the index knows, and finishes after the response
+  (`Application::afterResponse()`), all the invalidations of a request
+  within `index_scan_deferred_wait_ms` (60 s; 0: never later). Until then a
+  following request can still read an item the scan has not reached.
+  Elsewhere (a CLI, a worker, no FastCGI) it waits up to
+  `index_scan_wait_ms` (5 s) and answers false when the scan outlasts it.
 - Best for: projects with many tagged cache entries where invalidation speed matters.
 
 ![Redisearch store - write, read and invalidate flow](docs/cache/redisearch.png)
@@ -1355,6 +1365,8 @@ cache:
       invalidation_window_ms: 60000    # Invalidation guard: how long a delete is remembered; 0 = off (see above)
       error_retry_ms: 1000             # Stale-if-error: how soon a computation that failed is tried again (ms)
       invalidate_page: 2500            # Redisearch store: matches an invalidation reads per cursor page
+      index_scan_wait_ms: 5000         # Redisearch store: the longest an invalidation waits for the scan of a new index (0: no wait)
+      index_scan_deferred_wait_ms: 60000  # Redisearch store: the same for the invalidations finished after the response, together (0: none is)
     compression:
       enabled: yes
       threshold: 2048

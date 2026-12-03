@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace Tests\Cache\Store;
 
+use Closure;
+use LogicException;
 use Ovos\Cache\Redis\Functions;
 use Ovos\Cache\Stale;
 use Ovos\Cache\Store\Redisearch as Store;
@@ -19,17 +21,21 @@ use Ovos\Test\Cache\Store\TraitRedis;
 use Ovos\Test\Cache\Store\TraitTagIndexMiss;
 use Ovos\Test\Cache\Store\TagIndexCounting;
 use Override;
+use Redis as RedisClient;
 use RedisException;
 
 use function array_fill_keys;
+use function array_filter;
 use function array_map;
 use function bin2hex;
+use function count;
 use function hrtime;
 use function implode;
 use function is_array;
 use function preg_match;
 use function random_bytes;
 use function str_contains;
+use function substr_count;
 
 /**
  * Redisearch
@@ -315,6 +321,272 @@ class Redisearch extends Test
 			&& $this->itemsTagged($store, $tag) === 0
 			// without a queue nobody waits for a lock: each process polls
 			&& ($queues === false || $waitedMs >= 250);
+	}
+	
+	/**
+	 * RULE: where the client can be answered first (a deferrer for
+	 * invalidations), an invalidation whose index is not ready does not wait:
+	 * it hands the rest to the deferrer, once, and answers. The rest, run
+	 * later, waits for the scan and removes every item - also those written
+	 * before the index existed
+	 */
+	public function anInvalidationWithinTheScanFinishesAfterTheResponse(): bool
+	{
+		$store = $this->scanningStore(['index_scan_wait_ms' => 30000]);
+		$passes = [];
+		$store->setInvalidationDeferrer(function(Closure $pass) use (&$passes): void
+		{
+			$passes[] = $pass;
+		});
+		$tag = 'deferredtag';
+		$strays = $this->itemsWithoutIndex($store, 'deferred-', $tag);
+		
+		try
+		{
+			$start = hrtime(true);
+			$invalidated = $store->invalidateTags([$tag]);
+			$waitedMs = (hrtime(true) - $start) / 1000000;
+			
+			// an item the rest has to remove, whatever went already
+			$this->store->set('deferred-late', 'test', 60, [$tag]);
+			$late = $this->store->get('deferred-late', queue: false) === 'test';
+			
+			// the response is out: the scan is waited for now
+			$store->scanning = false;
+			$finished = count($passes) === 1
+				&& $passes[0]() === true;
+		}
+		finally
+		{
+			$store->getClient()->unlink($strays);
+		}
+		
+		return $invalidated === true
+			// far from the bound it would wait inline
+			&& $waitedMs < 5000
+			&& $late
+			&& $finished
+			&& $this->store->get('deferred-late', queue: false) === null
+			&& $this->itemsTagged($store, $tag) === 0
+			&& $store->get('deferred-0', queue: false) === null
+			&& $store->get('deferred-999', queue: false) === null;
+	}
+	
+	/**
+	 * RULE: an invalidation whose index is ready hands nothing to the
+	 * deferrer - its items are gone when it answers
+	 */
+	public function anInvalidationOnAReadyIndexDefersNothing(): bool
+	{
+		$store = $this->getStore(Store::class, ['index_scan_wait_ms' => 30000]);
+		// leaves the index ready, whatever the rules before left
+		$store->invalidateTags(['readytag']);
+		$passes = [];
+		$store->setInvalidationDeferrer(function(Closure $pass) use (&$passes): void
+		{
+			$passes[] = $pass;
+		});
+		$store->set('ready-index', 'test', 60, ['readytag']);
+		
+		return $store->invalidateTags(['readytag']) === true
+			&& $passes === []
+			&& $store->get('ready-index', queue: false) === null;
+	}
+	
+	/**
+	 * RULE: the invalidations finished after the response wait for the scan
+	 * together (index_scan_deferred_wait_ms), not each for itself - the
+	 * process is held meanwhile. A scan that never ends: the first waits the
+	 * bound, the second does not wait; both answer false and log, neither
+	 * throws, and what the index knows is removed
+	 */
+	public function theInvalidationsFinishedLaterShareOneBound(): bool
+	{
+		$store = $this->scanningStore([
+			'index_scan_wait_ms' => 30000,
+			'index_scan_deferred_wait_ms' => 400,
+		]);
+		$passes = [];
+		$store->setInvalidationDeferrer(function(Closure $pass) use (&$passes): void
+		{
+			$passes[] = $pass;
+		});
+		$this->store->set('shared-bound-1', 'test', 60, ['sharedboundtag1']);
+		$this->store->set('shared-bound-2', 'test', 60, ['sharedboundtag2']);
+		$store->invalidateTags(['sharedboundtag1']);
+		$store->invalidateTags(['sharedboundtag2']);
+		if(count($passes) !== 2)
+		{
+			return false;
+		}
+		// items the rest has to remove, whatever went already
+		$this->store->set('shared-bound-1', 'test', 60, ['sharedboundtag1']);
+		$this->store->set('shared-bound-2', 'test', 60, ['sharedboundtag2']);
+		$late = $this->store->get('shared-bound-1', queue: false) === 'test'
+			&& $this->store->get('shared-bound-2', queue: false) === 'test';
+		$store->logged = [];
+		
+		$start = hrtime(true);
+		$first = $passes[0]();
+		$firstMs = (hrtime(true) - $start) / 1000000;
+		$start = hrtime(true);
+		$second = $passes[1]();
+		$secondMs = (hrtime(true) - $start) / 1000000;
+		$logged = implode(' ', array_map(static fn(array $event): string => (string)($event[0] ?? ''), $store->logged));
+		
+		return $late
+			&& $first === false
+			&& $second === false
+			&& $firstMs >= 400
+			&& $firstMs < 2000
+			// the bound is not waited twice
+			&& $secondMs < 400
+			&& substr_count($logged, 'is not ready within 400 ms') === 2
+			&& $this->store->get('shared-bound-1', queue: false) === null
+			&& $this->store->get('shared-bound-2', queue: false) === null;
+	}
+	
+	/**
+	 * RULE: a store told to finish no invalidation later
+	 * (index_scan_deferred_wait_ms: 0) waits for its index itself, deferrer
+	 * or not
+	 */
+	public function aStoreToldNotToDeferWaitsItself(): bool
+	{
+		$store = $this->scanningStore([
+			'index_scan_wait_ms' => 50,
+			'index_scan_deferred_wait_ms' => 0,
+		]);
+		$passes = [];
+		$store->setInvalidationDeferrer(function(Closure $pass) use (&$passes): void
+		{
+			$passes[] = $pass;
+		});
+		
+		$start = hrtime(true);
+		$invalidated = $store->invalidateTags(['nodeferraltag']);
+		$waitedMs = (hrtime(true) - $start) / 1000000;
+		
+		return $invalidated === false
+			&& $passes === []
+			&& $waitedMs >= 50
+			&& $waitedMs < 2000;
+	}
+	
+	/**
+	 * RULE: a deferrer that runs the rest at once (the request is being
+	 * wound up) gets it after the invalidation removed what the index knows,
+	 * and what the rest throws does not reach the caller of the invalidation
+	 */
+	public function aRestRunAtOnceThrowsNothing(): bool
+	{
+		$store = new class(...$this->storeArguments(['index_scan_deferred_wait_ms' => 50])) extends Store
+		{
+			public array $calls = [];
+			
+			public bool $throws = false;
+			
+			public array $logged = [];
+			
+			#[Override]
+			protected function indexScanOver(
+				string $type,
+			): ?bool
+			{
+				$over = parent::indexScanOver($type);
+				
+				return $over === true
+					? false
+					: $over;
+			}
+			
+			#[Override]
+			protected function removeMatches(
+				RedisClient $client,
+				string $type,
+				string $query,
+				bool $hard,
+			): bool
+			{
+				$this->calls[] = 'remove';
+				if($this->throws)
+				{
+					throw new LogicException('the rest failed');
+				}
+				
+				return parent::removeMatches($client, $type, $query, $hard);
+			}
+			
+			#[Override]
+			public function log(
+				...$event,
+			): static
+			{
+				$this->logged[] = $event;
+				
+				return $this;
+			}
+		};
+		$results = [];
+		$store->setInvalidationDeferrer(function(Closure $pass) use ($store, &$results): void
+		{
+			$store->calls[] = 'rest';
+			// the rest of the second one throws
+			$store->throws = count($results) === 1;
+			$results[] = $pass();
+			$store->throws = false;
+		});
+		// the index is there for both
+		$this->store->invalidateTags(['atoncetag']);
+		
+		$first = $store->invalidateTags(['atoncetag']);
+		$second = $store->invalidateTags(['atoncetag']);
+		$thrown = array_filter($store->logged, static fn(array $event): bool => ($event[0] ?? null) instanceof LogicException);
+		
+		return $first === true
+			&& $second === true
+			&& $store->calls === ['remove', 'rest', 'remove', 'remove', 'rest', 'remove']
+			&& $results === [false, false]
+			&& count($thrown) === 1;
+	}
+	
+	/**
+	 * A store that sees the background scan of its index running until told
+	 * otherwise ($scanning) - a real scan can be over before anything asks -
+	 * and keeps what it logs ($logged)
+	 */
+	protected function scanningStore(
+		array $storeOptions,
+	): Store
+	{
+		return new class(...$this->storeArguments($storeOptions)) extends Store
+		{
+			public bool $scanning = true;
+			
+			public array $logged = [];
+			
+			#[Override]
+			protected function indexScanOver(
+				string $type,
+			): ?bool
+			{
+				$over = parent::indexScanOver($type);
+				
+				return $this->scanning && $over === true
+					? false
+					: $over;
+			}
+			
+			#[Override]
+			public function log(
+				...$event,
+			): static
+			{
+				$this->logged[] = $event;
+				
+				return $this;
+			}
+		};
 	}
 	
 	/**

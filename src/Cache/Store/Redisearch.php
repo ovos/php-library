@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Ovos\Cache\Store;
 
+use Closure;
 use Ovos\ArrayObject;
 use Ovos\Cache\Stale;
 use Ovos\Cache\Store\KeyValue\TagIndex;
@@ -10,6 +11,7 @@ use Override;
 use Redis as RedisClient;
 use RedisClusterException;
 use RedisException;
+use Throwable;
 
 use function array_chunk;
 use function array_map;
@@ -40,7 +42,9 @@ use function usleep;
  * An invalidation searches an index whose background scan is over (see
  * indexReady()): within the scan a search misses the items the scan has
  * not reached yet, and FT.AGGREGATE can answer no rows for items written
- * after the FT.CREATE - the invalidation would leave them
+ * after the FT.CREATE - the invalidation would leave them. Where the
+ * client can be answered first (setInvalidationDeferrer()), an invalidation
+ * that meets a scan finishes after the response instead of holding it
  *
  * @author Marcin Gil <mg@ovos.at>
  */
@@ -77,9 +81,38 @@ class Redisearch extends TagIndex
 	 */
 	public const string TYPE_INDEX_LOCK = 'index-lock';
 	
+	/**
+	 * The longest the invalidations finished after the response wait for the
+	 * background scan, in ms, all of a request together (store option
+	 * "index_scan_deferred_wait_ms"; 0: none is finished later, each waits
+	 * as INDEX_SCAN_WAIT_MS says). A bound all the same: the process is held
+	 * until they are through
+	 */
+	public const int INDEX_SCAN_DEFERRED_WAIT_MS = 60000;
+	
 	protected int $invalidatePage = self::INVALIDATE_PAGE;
 	
 	protected int $indexScanWaitMs = self::INDEX_SCAN_WAIT_MS;
+	
+	protected int $indexScanDeferredWaitMs = self::INDEX_SCAN_DEFERRED_WAIT_MS;
+	
+	/**
+	 * Runs the rest of an invalidation later (see setInvalidationDeferrer());
+	 * null: the invalidation waits for its index itself
+	 */
+	protected ?Closure $invalidationDeferrer = null;
+	
+	/**
+	 * When the wait of the deferred invalidations ends (hrtime): set by the
+	 * first of them to run, shared by those after it, forgotten when an
+	 * invalidation is deferred with none before it left to run
+	 */
+	protected int|float|null $deferredDeadline = null;
+	
+	/**
+	 * The deferred invalidations that have not run yet
+	 */
+	protected int $deferredPending = 0;
 	
 	#[Override]
 	public function setStoreOptions(
@@ -96,8 +129,38 @@ class Redisearch extends TagIndex
 		{
 			$this->indexScanWaitMs = max(0, (int)$wait);
 		}
+		if(($wait = $options->offsetGet('index_scan_deferred_wait_ms')) !== null)
+		{
+			$this->indexScanDeferredWaitMs = max(0, (int)$wait);
+		}
 		
 		return $this;
+	}
+	
+	/**
+	 * Where the client can be answered before the work ends: an invalidation
+	 * whose index is not ready (there is none, or its background scan runs)
+	 * removes what the index knows, hands the rest - the wait for the scan
+	 * and the removal of every match - to the deferrer as a closure to call
+	 * later, and returns. The tags are stamped before, so no value computed
+	 * before the invalidation is written meanwhile; an item the scan has not
+	 * reached is still read until the closure ran. Null (the default): the
+	 * invalidation waits itself, for indexScanWaitMs
+	 *
+	 * @param null|Closure(Closure): mixed $deferrer
+	 */
+	public function setInvalidationDeferrer(
+		?Closure $deferrer,
+	): static
+	{
+		$this->invalidationDeferrer = $deferrer;
+		
+		return $this;
+	}
+	
+	public function getInvalidationDeferrer(): ?Closure
+	{
+		return $this->invalidationDeferrer;
 	}
 	
 	/**
@@ -230,16 +293,38 @@ class Redisearch extends TagIndex
 			// the items found go, a soft one is marked
 			$this->stamp($tags);
 			
+			// the client is answered first: an index that is not ready is
+			// waited for after the response, and what it knows goes now
+			if($this->invalidationDeferrer !== null
+				&& $this->indexScanDeferredWaitMs > 0)
+			{
+				if(($over = $this->indexScanOver($type)) === true)
+				{
+					return $this->removeMatches($client, $type, $query, $hard);
+				}
+				
+				try
+				{
+					if($over === null)
+					{
+						// lost to another process: its index is searched
+						$this->indexCreateUnlimited($type);
+					}
+					
+					return $this->removeMatches($client, $type, $query, $hard);
+				}
+				finally
+				{
+					// last: a deferrer may run the rest at once, and whatever
+					// failed above, the rest is still owed
+					$this->deferInvalidation($type, $query, $hard);
+				}
+			}
+			
 			// the index with its scan over: a search within the scan misses
 			// items. Not ready within the bound: what is found goes, and the
 			// invalidation answers false - it may have left items
-			if(($ready = $this->indexReady($type)) === false)
-			{
-				$this->log(sprintf('Redisearch: the index "%s" is not ready after %d ms (there is none, or its background scan runs), the invalidation may have left items',
-					$type,
-					$this->indexScanWaitMs,
-				));
-			}
+			$ready = $this->indexReadyOrLogged($type, $this->indexScanWaitMs);
 			
 			return $this->removeMatches($client, $type, $query, $hard)
 				&& $ready;
@@ -248,6 +333,110 @@ class Redisearch extends TagIndex
 		{
 			$this->log($exception);
 		}
+		
+		return false;
+	}
+	
+	/**
+	 * Hands the rest of an invalidation (invalidateDeferred()) to the
+	 * deferrer. A deferrer that throws is logged: the rest is lost then
+	 */
+	protected function deferInvalidation(
+		string $type,
+		string $query,
+		bool $hard,
+	): void
+	{
+		if($this->deferredPending === 0)
+		{
+			// none left of those that waited together: a wait of its own
+			$this->deferredDeadline = null;
+		}
+		$this->deferredPending++;
+		
+		$rest = function() use ($type, $query, $hard): bool
+		{
+			try
+			{
+				return $this->invalidateDeferred($type, $query, $hard);
+			}
+			finally
+			{
+				$this->deferredPending--;
+			}
+		};
+		
+		try
+		{
+			($this->invalidationDeferrer)($rest);
+		}
+		catch(Throwable $throwable)
+		{
+			// not taken: nobody runs it, and the caller of the invalidation
+			// is not the one to hear of it
+			$this->deferredPending = max(0, $this->deferredPending - 1);
+			$this->log($throwable);
+		}
+	}
+	
+	/**
+	 * The rest of an invalidation that met an index not ready and returned
+	 * (see setInvalidationDeferrer()): waits for the index, then removes
+	 * every match of $query - what matches when it runs, so an item written
+	 * since the invalidation goes too. The deferred invalidations of a
+	 * process wait indexScanDeferredWaitMs together - once that passed, each
+	 * asks once and removes what it finds. Whether every match was removed;
+	 * logs, and throws nothing: it runs where nobody is left to catch
+	 */
+	protected function invalidateDeferred(
+		string $type,
+		string $query,
+		bool $hard,
+	): bool
+	{
+		try
+		{
+			if(($client = $this->getClient()) instanceof RedisClient === false)
+			{
+				$this->log(sprintf('Redisearch: no connection to finish the invalidation on the index "%s" with', $type));
+				
+				return false;
+			}
+			
+			$this->deferredDeadline ??= hrtime(true) + $this->indexScanDeferredWaitMs * 1000000;
+			$ready = $this->indexReadyOrLogged($type, $this->indexScanDeferredWaitMs, $this->deferredDeadline);
+			
+			return $this->removeMatches($client, $type, $query, $hard)
+				&& $ready;
+		}
+		catch(Throwable $throwable)
+		{
+			$this->log($throwable);
+		}
+		
+		return false;
+	}
+	
+	/**
+	 * indexReady(), with a log line when the index is not
+	 *
+	 * @throws RedisException
+	 */
+	protected function indexReadyOrLogged(
+		string $type,
+		int $waitMs,
+		int|float|null $deadline = null,
+	): bool
+	{
+		if($this->indexReady($type, $waitMs, $deadline) === true)
+		{
+			return true;
+		}
+		
+		$this->log(sprintf('Redisearch: the index "%s" is not ready within %d ms (there is none, or its background scan runs), the invalidation may have left items',
+			$type,
+			$waitMs,
+		));
 		
 		return false;
 	}
@@ -522,9 +711,10 @@ class Redisearch extends TagIndex
 	 * died is replaced when its lock expires. Without a queue each process
 	 * polls by itself.
 	 *
-	 * Whether the index is ready - false when indexScanWaitMs passed first (a
+	 * Whether the index is ready - false when $waitMs passed first (a
 	 * request cannot wait for a scan of any length; the scan goes on by
-	 * itself). A process that waits for the lock looks at the bound each time
+	 * itself), or $deadline (hrtime) where the wait began before this call.
+	 * A process that waits for the lock looks at the bound each time
 	 * it wakes, and its waits are no longer than the bound, so it answers
 	 * within about twice the bound. A store told not to wait (0) creates a
 	 * missing index and answers true.
@@ -537,24 +727,36 @@ class Redisearch extends TagIndex
 	 */
 	protected function indexReady(
 		string $type,
+		int $waitMs,
+		int|float|null $deadline = null,
 	): bool
 	{
 		if(($over = $this->indexScanOver($type)) === true)
 		{
 			return true;
 		}
-		if($this->indexScanWaitMs === 0)
+		if($waitMs === 0)
 		{
 			return $over !== null
 				|| $this->indexCreateUnlimited($type)
 				|| $this->indexScanOver($type) !== null;
 		}
 		
-		$deadline = hrtime(true) + $this->indexScanWaitMs * 1000000;
+		$deadline ??= hrtime(true) + $waitMs * 1000000;
+		if(hrtime(true) >= $deadline)
+		{
+			if($over === null)
+			{
+				// nothing to wait with: the index is there for the search
+				$this->indexCreateUnlimited($type);
+			}
+			
+			return false;
+		}
 		$lockId = $this->getType(static::TYPE_INDEX_LOCK);
 		$memoLock = $this->getMemoLock();
 		// the lock's TTL is also how long a wait for it lasts
-		$lockTtlMs = max(100, min($memoLock->getQueueLockTtlMs(), $this->indexScanWaitMs));
+		$lockTtlMs = max(100, min($memoLock->getQueueLockTtlMs(), $waitMs));
 		
 		return $memoLock->lockAndQueue(
 			$lockId,

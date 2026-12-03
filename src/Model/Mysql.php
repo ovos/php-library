@@ -1290,9 +1290,10 @@ abstract class Mysql
 		
 		try
 		{
+			// through the service: it tells the store where an invalidation
+			// can finish after the response (see CacheService::getStore())
 			$store = $this->container
 				->get(CacheService::SYMBOL)
-				->getPersistent()
 				->getStore();
 				
 			if($store instanceof TagsStore)

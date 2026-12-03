@@ -102,6 +102,11 @@ class Application
 	protected bool $responseFinished = false;
 	
 	/**
+	 * Whether terminateServices() runs or ran (see isTerminating())
+	 */
+	protected bool $terminating = false;
+	
+	/**
 	 * A response went out before the request ended (finishResponse()):
 	 * nothing is sent after it
 	 */
@@ -135,6 +140,7 @@ class Application
 	
 	public function run(): void
 	{
+		$this->terminating = false;
 		$request = $this->getRequest();
 		
 		$router = $this->getRouter();
@@ -778,6 +784,18 @@ class Application
 	}
 	
 	/**
+	 * Whether the request is being wound up, or was: the afterResponse()
+	 * callbacks run, the services' terminate() after them, or what PHP still
+	 * calls after both (a later shutdown function, a destructor). A callback
+	 * registered now is not called any more - work that would be deferred is
+	 * done at once instead
+	 */
+	public function isTerminating(): bool
+	{
+		return $this->terminating;
+	}
+	
+	/**
 	 * Sends $response now and releases the client (fastcgi_finish_request()),
 	 * so the request goes on working with nobody waiting - the page cache
 	 * serves a stale page this way and renders the fresh one after it.
@@ -933,6 +951,8 @@ class Application
 
 	protected function terminateServices(): void
 	{
+		$this->terminating = true;
+		
 		foreach($this->afterResponse as $callback)
 		{
 			try
