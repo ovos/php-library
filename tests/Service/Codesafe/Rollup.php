@@ -291,10 +291,10 @@ class Rollup extends Test
 		});
 		// a controller class the dispatcher can find; the container builds and keeps one
 		$name = 'RouteProbe' . bin2hex(random_bytes(4));
-		class_alias($probe::class, Controller::NAMESPACE . $name);
+		class_alias($probe::class, Controller::NAMESPACE_PREFIX . $name);
 		$container = $this->container;
 		$dispatched = $this->sharedRequestKept(static fn(): Controller
-			=> $container->getClass(Controller::NAMESPACE . $name));
+			=> $container->getClass(Controller::NAMESPACE_PREFIX . $name));
 		$dispatcher = new Dispatcher($container);
 		
 		$request = new Request;

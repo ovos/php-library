@@ -49,7 +49,7 @@ class Controller
 	use LogsEvents;
 	use Translatable;
 	
-	public const string NAMESPACE = 'Controllers\\';
+	public const string NAMESPACE_PREFIX = 'Controllers\\';
 	
 	public const string WILDCARD = '*';
 	

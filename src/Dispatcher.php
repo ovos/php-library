@@ -34,7 +34,7 @@ class Dispatcher
 			throw new NotFoundException(
 				'Invalid controller name.');
 		}
-		$controllerClassNs = Controller::NAMESPACE . $controllerClass;
+		$controllerClassNs = Controller::NAMESPACE_PREFIX . $controllerClass;
 		if(class_exists($controllerClassNs) === false)
 		{
 			throw new NotFoundException(
