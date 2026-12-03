@@ -118,7 +118,7 @@ filters, validators and output conversions, for HTML pages and JSON APIs ·
 
 ## Requirements
 
-* PHP 8.3 - 8.5
+* PHP 8.3 - 8.6
 * MySQL 8.0 - 9.6
 * Redis 8.0+ (standalone or Redis Cluster)
 * Extensions: `apcu`, `yaml`, `redis`, `intl`, `mbstring`, `pdo`, `json`, `simplexml`, `openssl`, `curl`, `zend-opcache`
@@ -193,8 +193,8 @@ filters, validators and output conversions, for HTML pages and JSON APIs ·
     "ext-yaml": "*",
     "ext-intl": "*",
     "ext-pdo": "*",
-    "ovos/php-library": "dev-release/8.5",
-    "ovos/php-module-system": "dev-release/8.5"
+    "ovos/php-library": "dev-release/8.6",
+    "ovos/php-module-system": "dev-release/8.6"
   },
   "autoload": {
     "psr-4": {
