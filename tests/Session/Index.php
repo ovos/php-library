@@ -9,6 +9,7 @@ use Ovos\Container\Inject;
 use Ovos\Exception;
 use Ovos\Session\Handler\RedisJson as Handler;
 use Ovos\Test;
+use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
 use Override;
 use RedisException;
@@ -391,6 +392,87 @@ class Index extends Test
 		}
 		
 		return false;
+	}
+	
+	/**
+	 * RULE: a search that timed out leaves no late reply for the next one:
+	 * the index's client is closed and connects again, so the next count
+	 * answers its own query. The server is paused past the client's read
+	 * timeout; only where TESTS[EXCLUSIVE_SERVERS] allows it.
+	 * Falsify: send the command of Index::raw() without sendOrClose().
+	 */
+	public function aTimedOutSearchLeavesNoLateReplyForTheNextCall(): bool
+	{
+		if($this->config->getPath(['tests_options', 'exclusive_servers']) !== true)
+		{
+			throw new SkipException('holds the server: set TESTS[EXCLUSIVE_SERVERS] = yes'
+				. ' in ci/.env, only for a server nobody else uses');
+		}
+		
+		$config = $this->connectionConfig(0);
+		$config->read_timeout = 0.2;
+		$session = new Handler(
+			new Connection($config),
+			new Connection($this->connectionConfig(0)),
+			self::PREFIX,
+			new ArrayObject([
+				'lifetime' => 60,
+				'index' => $this->indexConfig(),
+			]),
+		);
+		$session->open(bin2hex(random_bytes(16)));
+		$this->sessions[] = $session;
+		
+		$session->set(['auth', 'ok'], true);
+		$this->searchUntil($session, '@authenticated:{true}', 1);
+		$index = $session->index();
+		
+		$admin = (new Connection($this->connectionConfig(0)))->getClient();
+		try
+		{
+			try
+			{
+				$paused = $admin->rawCommand('CLIENT', 'PAUSE', '500', 'ALL');
+			}
+			catch(RedisException)
+			{
+				$paused = false;
+			}
+			if($paused === false)
+			{
+				throw new SkipException('the server refuses CLIENT PAUSE');
+			}
+			
+			// no session is anonymous: its late reply would count none
+			$timedOut = false;
+			try
+			{
+				$index->search('@authenticated:{false}');
+			}
+			catch(Throwable)
+			{
+				$timedOut = true;
+			}
+			
+			// the late reply arrives while nothing is asked
+			usleep(700000);
+			
+			$counted = $index->count('*');
+		}
+		finally
+		{
+			try
+			{
+				$admin->rawCommand('CLIENT', 'UNPAUSE');
+			}
+			finally
+			{
+				$admin->close();
+			}
+		}
+		
+		return $timedOut === true
+			&& $counted === 1;
 	}
 	
 	/**

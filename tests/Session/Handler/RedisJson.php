@@ -7,8 +7,10 @@ use Ovos\ArrayObject;
 use Ovos\Cache\Redis\Functions;
 use Ovos\Connection\Redis as Connection;
 use Ovos\Container\Inject;
+use Ovos\Exception;
 use Ovos\Session\Handler\RedisJson as Handler;
 use Ovos\Session\Node;
+use Ovos\Session\Redis\Store as RedisStore;
 use Ovos\Test;
 use Ovos\Test\Internal;
 use Ovos\Test\Parallel;
@@ -17,23 +19,35 @@ use Closure;
 use DateTime;
 use Override;
 use stdClass;
+use Redis as RedisClient;
+use RedisCluster as RedisClusterClient;
 use RedisException;
+use ReflectionFunction;
+use ReflectionNamedType;
+use ReflectionUnionType;
 use RuntimeException;
 use Throwable;
 
+use function array_filter;
 use function bin2hex;
 use function count;
+use function hash;
 use function implode;
+use function in_array;
 use function is_int;
+use function ksort;
 use function microtime;
 use function preg_match;
 use function random_bytes;
 use function sprintf;
+use function str_contains;
 use function substr;
 use function time;
 use function usleep;
 
 use const DIRECTORY_SEPARATOR;
+use const PHP_INT_MAX;
+use const PHP_INT_MIN;
 
 /**
  * RedisJson
@@ -147,6 +161,7 @@ class RedisJson extends Test
 	protected function bind(
 		string $sessionId,
 		?string $prefix = null,
+		?ArrayObject $config = null,
 	): Handler
 	{
 		$prefix ??= self::PREFIX;
@@ -155,12 +170,78 @@ class RedisJson extends Test
 			$this->connection,
 			$this->queueConnection,
 			$prefix,
-			$this->handlerConfig(),
+			$config ?? $this->handlerConfig(),
 		);
 		$session->open($sessionId);
 		
 		$this->sessions[] = $session;
 		$this->opened[] = [$prefix, $sessionId];
+		
+		return $session;
+	}
+	
+	/**
+	 * A store that runs its $afterMove step right after its rename() has
+	 * run, before it answers
+	 */
+	protected function movingStore(): RedisStore
+	{
+		return new class(
+			$this->connection,
+			$this->queueConnection,
+			self::PREFIX,
+			$this->handlerConfig(),
+		) extends RedisStore
+		{
+			public ?Closure $afterMove = null;
+			
+			#[Override]
+			public function rename(
+				string $sessionId,
+				string $newSessionId,
+				?string $activityKey = null,
+			): int
+			{
+				$moved = parent::rename($sessionId, $newSessionId, $activityKey);
+				if($this->afterMove !== null)
+				{
+					($this->afterMove)();
+				}
+				
+				return $moved;
+			}
+		};
+	}
+	
+	/**
+	 * A fresh session whose Redis work goes through the given store, cleaned
+	 * up by finalize()
+	 */
+	protected function onStore(
+		RedisStore $store,
+	): Handler
+	{
+		$session = new class(
+			$this->connection,
+			$this->queueConnection,
+			self::PREFIX,
+			$this->handlerConfig(),
+		) extends Handler
+		{
+			public function useStore(
+				RedisStore $store,
+			): static
+			{
+				$this->store = $store;
+				
+				return $this;
+			}
+		};
+		$sessionId = bin2hex(random_bytes(16));
+		$session->useStore($store)->open($sessionId);
+		
+		$this->sessions[] = $session;
+		$this->opened[] = [self::PREFIX, $sessionId];
 		
 		return $session;
 	}
@@ -177,13 +258,15 @@ class RedisJson extends Test
 	}
 	
 	/**
-	 * Waits until a client process raised its flag (it holds its lock)
+	 * Waits until a client process raised its flag (it holds its lock) -
+	 * "flag", or the one named
 	 */
 	protected function waitForFlag(
 		Handler $session,
+		string $name = 'flag',
 	): bool
 	{
-		$flagKey = self::PREFIX . ':flag:' . $session->getSessionId();
+		$flagKey = $this->clientKey($name, $session);
 		$client = $this->connection->getClient();
 		
 		for($attempt = 0; $attempt < 200; $attempt++)
@@ -207,8 +290,9 @@ class RedisJson extends Test
 		array $path,
 	): bool
 	{
-		$channel = self::PREFIX . ':' . $session->getSessionId()
-			. ':' . implode('.', $path) . ':channel';
+		// the documented channel name: a hash of the lock's prefixed id
+		$channel = 'memolock:' . hash('sha256', self::PREFIX . ':' . $session->getSessionId()
+			. ':' . implode('.', $path) . ':channel');
 		$client = $this->connection->getClient();
 		
 		for($attempt = 0; $attempt < 300; $attempt++)
@@ -1361,7 +1445,10 @@ class RedisJson extends Test
 			];
 	}
 	
-	public function objectsSurviveAsSerializedLeaves(): bool
+	/**
+	 * A date is stored as readable data and comes back as a date
+	 */
+	public function datesSurviveAsReadableData(): bool
 	{
 		$date = new DateTime('2026-07-06 12:00:00');
 		
@@ -1375,13 +1462,11 @@ class RedisJson extends Test
 	}
 	
 	/**
-	 * A plain user-space class (here Ovos\Url, exactly what a production application stores as
-	 * the post-login return_url) is not JsonSerializable/stdClass/ArrayObject,
-	 * so it round-trips through the serialized leaf and comes back as a real
-	 * instance - unlike DateTime it has no __serialize magic, so this covers
-	 * the generic "every property is serialized" path
+	 * Ovos\Url, what an application stores as the return_url after a login,
+	 * implements Storable: it is stored as its fields and comes back as a
+	 * real instance
 	 */
-	public function userSpaceObjectsSurviveAsSerializedLeaves(): bool
+	public function storableObjectsSurviveAsReadableData(): bool
 	{
 		$url = new Url('account', 'orders');
 		
@@ -1408,10 +1493,10 @@ class RedisJson extends Test
 	}
 	
 	/**
-	 * An ArrayObject is deep-normalized even though it is now
-	 * JsonSerializable: a nested opaque object still round-trips as a
-	 * serialized leaf and a nested binary string survives - the reason the
-	 * ArrayObject branch is checked before the JsonSerializable passthrough
+	 * An ArrayObject is deep-normalized although it is JsonSerializable: a
+	 * nested date round-trips as a date and a nested binary string survives
+	 * - the reason the ArrayObject branch is checked before the
+	 * JsonSerializable one
 	 */
 	public function arrayObjectIsDeepNormalized(): bool
 	{
@@ -1515,7 +1600,10 @@ class RedisJson extends Test
 			$first->set(['a'], 1); // touches
 			$one = $first->countActive() === 1;
 			
+			// a session with a document stored by an earlier request
 			$second = $this->session($prefix);
+			$this->connection->getClient()->rawCommand('JSON.SET',
+				$prefix . ':' . $second->getSessionId(), '$', '{"a":1}');
 			$second->get(['a']); // reads touch too
 			$two = $second->countActive() === 2;
 			
@@ -1545,7 +1633,7 @@ class RedisJson extends Test
 			&& $session->peek(['nothing']) === null
 			&& $session->peek(['ns']) instanceof Node
 			&& $session->peek(['missing']) instanceof Node
-			&& $session->peek(['when']) instanceof Node; // serialized leaf stays lazy
+			&& $session->peek(['when']) instanceof Node; // a stored date is a map: it stays lazy
 	}
 	
 	public function appendsToLists(): bool
@@ -1821,6 +1909,120 @@ class RedisJson extends Test
 	}
 	
 	/**
+	 * RULE: getMany() reads once none of its paths is covered by another
+	 * request's lock: with two values locked by two other processes, it
+	 * waits for both releases and answers both written values.
+	 * Falsify: let Store::checkedCallUntilFree() call without the checks
+	 * after its first wait.
+	 */
+	public function getManyWaitsUntilNoPathIsLocked(): bool
+	{
+		$session = $this->session();
+		$session->set(['a'], 'old');
+		$session->set(['b'], 'old');
+		
+		// "b" is held for 2500ms, "a" for 600ms from a later start: "a" goes first
+		$second = Parallel::spawn($this->clientCommand('second', $session));
+		$first = null;
+		
+		try
+		{
+			if($second === null
+				|| $this->waitForFlag($session, 'flag-second') === false)
+			{
+				return false;
+			}
+			
+			$first = Parallel::spawn($this->clientCommand('first', $session));
+			if($first === null
+				|| $this->waitForFlag($session, 'flag-first') === false)
+			{
+				return false;
+			}
+			
+			return $session->getMany([['a'], ['b']]) === ['a' => 'new', 'b' => 'new'];
+		}
+		finally
+		{
+			Parallel::close($first);
+			Parallel::close($second);
+			$this->connection->getClient()->del(
+				$this->clientKey('flag-first', $session),
+				$this->clientKey('flag-second', $session),
+			);
+		}
+	}
+	
+	/**
+	 * RULE: a stray message on a value lock's release channel does not end
+	 * a read's wait: get() answers the value the holder writes with its
+	 * release.
+	 * Falsify: answer a release from the subscription callback of
+	 * MemoLock\Redis::awaitRelease() whatever the locks say.
+	 */
+	public function aStrayMessageDoesNotEndARead(): bool
+	{
+		$session = $this->session();
+		$session->set(['v'], 'old');
+		
+		$process = Parallel::spawn($this->clientCommand('noisy', $session));
+		
+		try
+		{
+			if($process === null
+				|| $this->waitForFlag($session) === false)
+			{
+				return false;
+			}
+			
+			return $session->get(['v']) === 'new';
+		}
+		finally
+		{
+			Parallel::close($process);
+			$this->clearClientKeys($session);
+		}
+	}
+	
+	/**
+	 * RULE: nor does it let a write through: the write waits for the
+	 * holder's release, and its value is the one that stays.
+	 * Falsify: answer a release from the subscription callback of
+	 * MemoLock\Redis::awaitRelease() whatever the locks say.
+	 */
+	public function aStrayMessageDoesNotLetAWriteThrough(): bool
+	{
+		$session = $this->session();
+		$session->set(['v'], 'old');
+		
+		$process = Parallel::spawn($this->clientCommand('noisy', $session));
+		
+		try
+		{
+			if($process === null
+				|| $this->waitForFlag($session) === false)
+			{
+				return false;
+			}
+			
+			$session->set(['v'], 'mine');
+			$releasing = $this->isReleasing($session);
+			
+			// the holder's write is done once it has ended
+			Parallel::close($process);
+			$process = null;
+			
+			return $releasing === true
+				&& $session->get(['v']) === 'mine';
+		}
+		finally
+		{
+			Parallel::close($process);
+			$this->clearClientKeys($session);
+		}
+	}
+	
+	/**
 	 * A write refused by a value lock waits for the release; when the
 	 * session is destroyed during that wait, its second attempt is
 	 * dropped as well, and that request reports the refusal
@@ -2006,6 +2208,487 @@ class RedisJson extends Test
 		
 		// each client increments 20 times
 		return $session->get(['counter']) === self::CLIENTS * 20;
+	}
+	
+	/**
+	 * RULE: a number segment whose parent is a map addresses the key of its
+	 * digits - for get(), getMany(), has(), set(), remove(), increment(),
+	 * append(), getLocked() and a node's offsets alike; a PHP array keyed
+	 * by numbers is such a map.
+	 * Falsify: address a number segment as a list index whatever its
+	 * parent in session_resolve.
+	 */
+	public function integerSegmentsOnAMapAddressItsKeys(): bool
+	{
+		$session = $this->session();
+		$session->set(['ids'], [10 => 'ten', 20 => 'twenty', 30 => 'thirty']);
+		$node = $session->node(['ids']);
+		
+		$read = $session->get(['ids', 10]) === 'ten'
+			&& $session->get(['ids', '10']) === 'ten'
+			&& $session->getMany([['ids', 20]]) === ['ids.20' => 'twenty']
+			&& $session->has(['ids', 20]) === true
+			&& $node[30] === 'thirty'
+			&& isset($node[10]) === true
+			&& isset($node[11]) === false;
+		
+		$locked = $session->getLocked(['ids', 10]);
+		$session->set(['ids', 10], 'TEN');
+		$counted = $session->increment(['ids', 40]);
+		$appended = $session->append(['ids', 50], 'x');
+		$session->remove(['ids', 20]);
+		unset($node[30]);
+		$node[60] = 'sixty';
+		
+		$ids = $session->get(['ids']);
+		ksort($ids);
+		
+		return $read === true
+			&& $locked === 'ten'
+			&& $counted === 1
+			&& $appended === 1
+			&& $ids === [10 => 'TEN', 40 => 1, 50 => ['x'], 60 => 'sixty'];
+	}
+	
+	/**
+	 * RULE: an integer segment keeps every digit over the whole integer range.
+	 * On a map 2^53, 2^53 + 1, PHP_INT_MAX and PHP_INT_MIN are keys of their
+	 * own for set(), get(), increment(), remove() and getLocked(), and a lock
+	 * on one of them holds back a write to it and to no other; on a list none
+	 * of them is an element: reads find nothing, writes throw as for any index
+	 * outside the list and a removal removes nothing.
+	 * Falsify: send an integer segment as a bare number in encodePath().
+	 */
+	public function integerSegmentsKeepEveryDigit(): bool
+	{
+		$session = $this->session();
+		$client = $this->connection->getClient();
+		$integers = [9007199254740992, 9007199254740993, PHP_INT_MAX, PHP_INT_MIN];
+		
+		$session->set(['m'], ['x' => 0]);
+		$session->set(['l'], ['a', 'b']);
+		foreach($integers as $step => $integer)
+		{
+			$session->set(['m', $integer], 'v' . $integer);
+			$session->increment(['n', $integer], $step + 1);
+		}
+		
+		$read = [];
+		foreach($integers as $integer)
+		{
+			$read[] = $session->get(['m', $integer]);
+		}
+		$locked = $session->getLocked(['m', 9007199254740993]);
+		$session->releaseLock(['m', 9007199254740993]);
+		$session->remove(['m', PHP_INT_MIN]);
+		
+		// another request's lock on 2^53 + 1, after the documented key layout
+		$client->set(self::PREFIX . ':' . $session->getSessionId() . ':m.9007199254740993:lock',
+			'foreign', ['PX' => 400]);
+		$startedAt = microtime(true);
+		$session->set(['m', 9007199254740992], 'beside the lock');
+		$besideTook = microtime(true) - $startedAt;
+		$heldValue = $session->get(['m', 9007199254740993]);
+		$session->set(['m', 9007199254740993], 'after the lock');
+		$heldTook = microtime(true) - $startedAt;
+		
+		// on a list no such integer is an element
+		$listed = [];
+		$messages = [];
+		foreach($integers as $integer)
+		{
+			$listed[] = $session->get(['l', $integer]);
+			$listed[] = $session->has(['l', $integer]);
+			$listed[] = $session->getLocked(['l', $integer]);
+			$session->releaseLock(['l', $integer]);
+			$session->remove(['l', $integer]);
+			foreach([
+				static fn(): mixed => $session->set(['l', $integer], 'x'),
+				static fn(): mixed => $session->increment(['l', $integer]),
+			] as $call)
+			{
+				try
+				{
+					$call();
+				}
+				catch(Exception $exception)
+				{
+					$messages[] = $exception->getMessage();
+				}
+			}
+		}
+		
+		$map = $session->get(['m']);
+		$counted = $session->get(['n']);
+		ksort($counted);
+		
+		return $read === ['v9007199254740992', 'v9007199254740993', 'v' . PHP_INT_MAX, 'v' . PHP_INT_MIN]
+			&& $locked === 'v9007199254740993'
+			&& $counted === [PHP_INT_MIN => 4, 9007199254740992 => 1, 9007199254740993 => 2, PHP_INT_MAX => 3]
+			&& $besideTook < 0.2
+			&& $heldValue === 'v9007199254740993'
+			&& $heldTook >= 0.3
+			&& count($map) === 4
+			&& $map['x'] === 0
+			&& $map[9007199254740992] === 'beside the lock'
+			&& $map[9007199254740993] === 'after the lock'
+			&& $map[PHP_INT_MAX] === 'v' . PHP_INT_MAX
+			&& $listed === [null, false, null, null, false, null, null, false, null, null, false, null]
+			&& count($messages) === 8
+			&& count(array_filter($messages, static fn(string $message): bool
+				=> str_contains($message, 'A list with entries is in the way'))) === 8
+			&& $session->get(['l']) === ['a', 'b'];
+	}
+	
+	/**
+	 * RULE: getJourney() answers a list whatever the journey key holds:
+	 * nothing and a scalar are the empty list, a map its values.
+	 * Falsify: answer what the journey key holds as it is.
+	 */
+	public function getJourneyAnswersAList(): bool
+	{
+		$session = $this->session();
+		$nothing = $session->getJourney();
+		$session->set([Handler::KEY_JOURNEY], 'no timeline');
+		$scalar = $session->getJourney();
+		$session->set([Handler::KEY_JOURNEY], ['a' => ['t' => 1]]);
+		$map = $session->getJourney();
+		
+		return $nothing === []
+			&& $scalar === []
+			&& $map === [['t' => 1]];
+	}
+	
+	/**
+	 * RULE: a request on an ended id stamps it into the activity set no
+	 * more: its touch puts nothing back into the count of active sessions.
+	 * Falsify: stamp the id in session_touch whether or not its retired
+	 * mark exists.
+	 */
+	public function aRequestOnAnEndedIdStaysOutOfTheActivitySet(): bool
+	{
+		$client = $this->connection->getClient();
+		$activityKey = self::PREFIX . ':activity';
+		$session = $this->session();
+		$session->set(['v'], 1);
+		$sessionId = (string)$session->getSessionId();
+		$stamped = $client->zScore($activityKey, $sessionId) !== false;
+		
+		// a request that was already running on the id touches after the logout
+		$late = $this->bind($sessionId);
+		$session->destroy();
+		$late->get(['v']);
+		
+		return $stamped === true
+			&& $client->zScore($activityKey, $sessionId) === false;
+	}
+	
+	/**
+	 * RULE: an id with nothing stored stays out of the activity set: a read,
+	 * has() and a remove() of nothing stamp nothing. The first write that
+	 * creates the document stamps it - set(), increment() and append() -
+	 * also when this request's touch found nothing, and so does the first
+	 * write on an id bound after the touch and on the new id of a move that
+	 * found no document.
+	 * Falsify: stamp the activity set in session_touch whether or not the
+	 * document exists; leave out the stamp after a write that landed; keep
+	 * the stamp state in open(); keep it in rename() when nothing moved.
+	 */
+	public function anIdThatHoldsNothingIsNotCounted(): bool
+	{
+		$client = $this->connection->getClient();
+		$activityKey = self::PREFIX . ':' . Handler::TYPE_ACTIVITY;
+		$counted = static fn(?string $sessionId): bool => $client->zScore($activityKey, (string)$sessionId) !== false;
+		
+		// a request that only looks
+		$reader = $this->session();
+		$reader->get(['a']);
+		$reader->has(['a']);
+		$reader->remove(['a']);
+		$read = $counted($reader->getSessionId());
+		
+		// a request whose touch found nothing, then writes
+		$writers = [];
+		foreach(['set', 'increment', 'append'] as $write)
+		{
+			$writer = $this->session();
+			$writer->get(['a']);
+			$before = $counted($writer->getSessionId());
+			match($write)
+			{
+				'set' => $writer->set(['a'], 1),
+				'increment' => $writer->increment(['a']),
+				'append' => $writer->append(['a'], 'x'),
+			};
+			$writers[$write] = $before === false
+				&& $counted($writer->getSessionId()) === true;
+		}
+		
+		// an id bound after this request's touch, as the service binds a fresh one
+		$fresh = $this->session();
+		$fresh->set(['a'], 1);
+		$this->bind((string)$fresh->getSessionId());
+		$freshId = bin2hex(random_bytes(16));
+		$fresh->open($freshId);
+		$fresh->set(['b'], 1);
+		
+		// a move that finds no document: it went away after the touch
+		$moved = $this->session();
+		$moved->set(['a'], 1);
+		$client->del(self::PREFIX . ':' . $moved->getSessionId());
+		$movedId = bin2hex(random_bytes(16));
+		$movedAnything = $moved->rename($movedId);
+		$movedBefore = $counted($movedId);
+		$moved->set(['b'], 1);
+		
+		return $read === false
+			&& $writers === ['set' => true, 'increment' => true, 'append' => true]
+			&& $counted($freshId) === true
+			&& $movedAnything === false
+			&& $movedBefore === false
+			&& $counted($movedId) === true;
+	}
+	
+	/**
+	 * RULE: the commands the handler hands its store take either client the
+	 * store accepts, a cluster's included: no parameter type refuses one;
+	 * rename() hands it none.
+	 * Falsify: type the closure of countActive() for the single-server
+	 * client only.
+	 */
+	public function theCommandsTakeEitherClient(): bool
+	{
+		$store = new class(
+			$this->connection,
+			$this->queueConnection,
+			self::PREFIX,
+			$this->handlerConfig(),
+		) extends RedisStore
+		{
+			/**
+			 * @var Closure[]
+			 */
+			public array $sent = [];
+			
+			#[Override]
+			public function send(
+				Closure $commands,
+			): mixed
+			{
+				$this->sent[] = $commands;
+				
+				return null;
+			}
+		};
+		$session = $this->onStore($store);
+		$session->countActive();
+		$session->gc();
+		$session->rename(bin2hex(random_bytes(16)));
+		
+		$accepting = 0;
+		foreach($store->sent as $commands)
+		{
+			$type = (new ReflectionFunction($commands))->getParameters()[0]->getType();
+			$names = [];
+			foreach($type instanceof ReflectionUnionType ? $type->getTypes() : [$type] as $named)
+			{
+				$names[] = $named instanceof ReflectionNamedType
+					? $named->getName()
+					: 'mixed';
+			}
+			
+			if(in_array('mixed', $names, true) === true
+				|| in_array(RedisClusterClient::class, $names, true) === true)
+			{
+				$accepting++;
+			}
+		}
+		
+		return count($store->sent) === 2
+			&& $accepting === 2;
+	}
+	
+	/**
+	 * RULE: a logout of an id that holds nothing leaves no mark, nothing of
+	 * it could come back. The id a mark names is marked all the same: after
+	 * another request moved a session not yet written to a new id, a logout
+	 * on the old id refuses that request's writes on the new one.
+	 * Falsify: write the mark in session_end whether or not there was a
+	 * document; leave a named id unmarked when it holds nothing.
+	 */
+	public function aLogoutOfAnIdThatHoldsNothingLeavesNoMark(): bool
+	{
+		$client = $this->connection->getClient();
+		
+		$nothing = $this->session();
+		$nothing->destroy();
+		$unmarked = (int)$client->exists($this->markKey((string)$nothing->getSessionId())) === 0;
+		
+		// a login moves an unwritten session on, a logout on its old id follows
+		$session = $this->session();
+		$late = $this->bind((string)$session->getSessionId());
+		$newSessionId = bin2hex(random_bytes(16));
+		$session->rename($newSessionId);
+		$late->destroy();
+		$session->set(['user'], 1);
+		
+		return $unmarked === true
+			&& (int)$client->exists($this->markKey($newSessionId)) === 1
+			&& $session->isRetired() === true
+			&& $session->exists() === false;
+	}
+	
+	/**
+	 * RULE: the new id of a move enters the activity set in the step that
+	 * moves the document, and the old id leaves it there: a logout of the
+	 * new id that comes right after the move leaves it out of the count,
+	 * while a move nobody follows counts the new id.
+	 * Falsify: stamp the activity set from PHP after the move in rename().
+	 */
+	public function anIdEndedRightAfterItsMoveStaysOutOfTheActivitySet(): bool
+	{
+		$client = $this->connection->getClient();
+		$activityKey = self::PREFIX . ':' . Handler::TYPE_ACTIVITY;
+		
+		$control = $this->session();
+		$control->set(['a'], 1);
+		$controlId = bin2hex(random_bytes(16));
+		$control->rename($controlId);
+		
+		$store = $this->movingStore();
+		$session = $this->onStore($store);
+		$session->set(['a'], 1);
+		$oldSessionId = (string)$session->getSessionId();
+		$stamped = $client->zScore($activityKey, $oldSessionId) !== false;
+		
+		// another request logs the new id out as soon as the move has run
+		$newSessionId = bin2hex(random_bytes(16));
+		$store->afterMove = function() use ($newSessionId): void
+		{
+			$this->bind($newSessionId)->destroy();
+		};
+		$moved = $session->rename($newSessionId);
+		
+		return $client->zScore($activityKey, $controlId) !== false
+			&& $stamped === true
+			&& $moved === true
+			&& (int)$client->exists(self::PREFIX . ':' . $newSessionId) === 0
+			&& $client->zScore($activityKey, $newSessionId) === false
+			&& $client->zScore($activityKey, $oldSessionId) === false;
+	}
+	
+	/**
+	 * RULE: a handler bound to no id asks Redis nothing: exists() and
+	 * releaseLock() answer false without taking the client.
+	 * Falsify: drop the unbound check from exists().
+	 */
+	public function anUnboundHandlerAsksNothing(): bool
+	{
+		$connection = new class($this->config->getPath(['connections', 'redis'])) extends Connection
+		{
+			public int $clients = 0;
+			
+			#[Override]
+			public function getClient(): ?RedisClient
+			{
+				$this->clients++;
+				
+				return parent::getClient();
+			}
+		};
+		$session = new Handler(
+			$connection,
+			$this->queueConnection,
+			self::PREFIX,
+			$this->handlerConfig(),
+		);
+		$connection->clients = 0;
+		
+		return $session->exists() === false
+			&& $session->releaseLock(['v']) === false
+			&& $connection->clients === 0;
+	}
+	
+	/**
+	 * RULE: the channel a lock's release is published on names neither the
+	 * session nor the path: this test's own listener to every channel hears
+	 * the release of its update() on the documented channel, and no channel
+	 * it hears carries the session id or a path segment. The listener counts
+	 * as there once it has heard the test's own message, so a pattern
+	 * listener of another client on the server proves nothing.
+	 * Falsify: name the channel after the lock's prefixed id in
+	 * MemoLock\Redis::channelName(); publish the release on another channel.
+	 */
+	public function theReleaseChannelNamesNoSessionOrPath(): bool
+	{
+		$session = $this->session();
+		$session->set(['basket', 'items'], ['a']);
+		$client = $this->connection->getClient();
+		$sessionId = (string)$session->getSessionId();
+		$stopChannel = $this->clientKey('stop', $session);
+		$readyChannel = $this->clientKey('ready', $session);
+		$heardKey = $this->clientKey('heard', $session);
+		
+		// the documented channel: a hash of the lock's prefixed id
+		$releaseChannel = 'memolock:' . hash('sha256', self::PREFIX . ':' . $sessionId . ':basket.items:channel');
+		
+		$process = Parallel::spawn($this->clientCommand('listen', $session));
+		if($process === null)
+		{
+			return false;
+		}
+		
+		try
+		{
+			// the listener is there once it has heard this test's own message
+			$listening = false;
+			for($attempt = 0; $attempt < 200 && $listening === false; $attempt++)
+			{
+				$client->publish($readyChannel, '1');
+				usleep(25000);
+				$listening = in_array($readyChannel, $client->lRange($heardKey, 0, -1), true);
+			}
+			
+			$session->update(['basket', 'items'],
+				static fn(array $items): array => [...$items, 'b']);
+			
+			// ends the listener
+			$client->publish($stopChannel, '1');
+			Parallel::close($process);
+			$process = null;
+			
+			$heard = $client->lRange($heardKey, 0, -1);
+		}
+		finally
+		{
+			Parallel::close($process);
+			$client->del($heardKey);
+		}
+		
+		$releases = 0;
+		foreach($heard as $channel)
+		{
+			if($channel === $stopChannel
+				|| $channel === $readyChannel)
+			{
+				continue;
+			}
+			
+			if(str_contains($channel, $sessionId) === true
+				|| str_contains($channel, 'basket') === true
+				|| str_contains($channel, 'items') === true)
+			{
+				return false;
+			}
+			
+			if($channel === $releaseChannel)
+			{
+				$releases++;
+			}
+		}
+		
+		return $listening === true
+			&& $releases > 0;
 	}
 	
 	protected function clientCommand(

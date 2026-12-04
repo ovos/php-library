@@ -6,18 +6,26 @@ namespace Tests\Session;
 use Ovos\ArrayObject;
 use Ovos\Connection\Redis as Connection;
 use Ovos\Container\Inject;
+use Ovos\Exception;
+use Ovos\Request;
 use Ovos\Service\Session as SessionService;
 use Ovos\Session\Handler\RedisJson as Handler;
+use Ovos\Session\Redis\Store as RedisStore;
 use Ovos\Session\Store\Json;
 use Ovos\Test;
+use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
+use Closure;
 use Override;
+use Redis as RedisClient;
 use RedisException;
 use Throwable;
 
 use function Ovos\container;
 
 use function bin2hex;
+use function count;
+use function is_array;
 use function preg_match;
 use function random_bytes;
 
@@ -350,6 +358,249 @@ class RetiredId extends Test
 	}
 	
 	/**
+	 * RULE: without a reachable session Redis a logout throws, and so does
+	 * startFresh(): neither passes for done, the request keeps its id and no
+	 * cookie is sent.
+	 * Falsify: return from the handler's destroy() when it has no client.
+	 */
+	public function aLogoutWithoutRedisThrows(): bool
+	{
+		$thrown = 0;
+		$services = [];
+		foreach(['destroy', 'startFresh'] as $method)
+		{
+			$service = $this->service();
+			$sessionId = $this->sessionId();
+			$service->bindJson($sessionId, $this->unreachableHandler());
+			$services[$sessionId] = $service;
+			
+			try
+			{
+				$service->{$method}();
+			}
+			catch(Exception)
+			{
+				$thrown++;
+			}
+		}
+		
+		foreach($services as $sessionId => $service)
+		{
+			if($service->getId() !== $sessionId
+				|| $service->cookies !== [])
+			{
+				return false;
+			}
+		}
+		
+		return $thrown === 2;
+	}
+	
+	/**
+	 * RULE: without a reachable session Redis regenerateId() throws, with
+	 * the old document kept or not: the request keeps its id, is not taken
+	 * for retired, and no cookie is sent.
+	 * Falsify: cast the rename reply to an integer in the store.
+	 */
+	public function anIdChangeWithoutRedisThrows(): bool
+	{
+		$thrown = 0;
+		$services = [];
+		foreach([true, false] as $deleteOld)
+		{
+			$service = $this->service();
+			$sessionId = $this->sessionId();
+			$service->bindJson($sessionId, $this->unreachableHandler());
+			$services[$sessionId] = $service;
+			
+			try
+			{
+				$service->regenerateId($deleteOld);
+			}
+			catch(Exception)
+			{
+				$thrown++;
+			}
+		}
+		
+		foreach($services as $sessionId => $service)
+		{
+			if($service->getId() !== $sessionId
+				|| $service->cookies !== []
+				|| $service->isRetired() === true)
+			{
+				return false;
+			}
+		}
+		
+		return $thrown === 2;
+	}
+	
+	/**
+	 * RULE: once the move has run, the id change is done: regenerateId()
+	 * answers true, the cookie carries the new id and the data is there,
+	 * the new id is counted active and the old one not - also when the
+	 * connection is lost right after the move, because the activity set
+	 * changes in the step that moves the document and nothing follows it.
+	 * Falsify: stamp the activity set from PHP after the move in rename().
+	 */
+	public function anIdChangeThatLandedIsDoneWhateverFollows(): bool
+	{
+		$service = $this->service();
+		$sessionId = $this->sessionId();
+		$handler = $this->breakingHandler();
+		$service->bindJson($sessionId, $handler);
+		$service->set('a', 1);
+		
+		try
+		{
+			$regenerated = $service->regenerateId();
+		}
+		catch(Throwable)
+		{
+			$regenerated = null;
+		}
+		finally
+		{
+			$handler->mend();
+		}
+		
+		$newId = (string)$service->getId();
+		$this->ids[] = $newId;
+		$client = $this->connection->getClient();
+		$activityKey = self::PREFIX . ':activity';
+		$counted = [
+			$client->zScore($activityKey, $newId) !== false,
+			$client->zScore($activityKey, $sessionId) !== false,
+		];
+		
+		return $regenerated === true
+			&& $newId !== $sessionId
+			&& $service->cookies === [$newId]
+			&& $service->isRetired() === false
+			&& $counted === [true, false]
+			&& $client->get(self::PREFIX . ':' . $sessionId . ':retired') === $newId
+			&& $this->handler($newId)->get(['a']) === 1;
+	}
+	
+	/**
+	 * RULE: at the memory limit a logout gets through the service with the
+	 * journey on: start() records the request where it can and goes on
+	 * where it cannot, so destroy() ends the session - as the first call of
+	 * the request or after a read - and startFresh() ends its own id; each
+	 * goes on on a fresh id. Below the limit the request is recorded, the
+	 * control that the journey is on. Fills the server's memory limit; only
+	 * where TESTS[EXCLUSIVE_SERVERS] allows it.
+	 * Falsify: let a failed journey record in startJson() throw.
+	 */
+	public function aLogoutGetsThroughAtTheMemoryLimitWithTheJourneyOn(): bool
+	{
+		$admin = $this->exclusiveAdmin()->getClient();
+		$client = $this->connection->getClient();
+		$journey = ['journey' => ['requests' => true]];
+		
+		// logged-in sessions; the control loads the function libraries before the limit
+		$ids = [];
+		foreach(['control', 'destroy', 'readThenDestroy', 'startFresh'] as $case)
+		{
+			$ids[$case] = $this->sessionId();
+			$this->handler($ids[$case])->set(['user'], ['id' => 42]);
+		}
+		$control = $this->service(session: $journey)->asHttp($ids['control']);
+		$controlRead = $control->get('user');
+		$recorded = count($this->handler($ids['control'])->getJourney());
+		
+		try
+		{
+			$limit = $admin->config('GET', 'maxmemory');
+			$policy = $admin->config('GET', 'maxmemory-policy');
+		}
+		catch(RedisException)
+		{
+			$limit = $policy = false;
+		}
+		if(is_array($limit) === false
+			|| is_array($policy) === false)
+		{
+			throw new SkipException('the server refuses CONFIG');
+		}
+		
+		$services = [];
+		$read = null;
+		$failed = [];
+		try
+		{
+			if($admin->config('SET', 'maxmemory-policy', 'noeviction') !== true
+				|| $admin->config('SET', 'maxmemory', '1') !== true)
+			{
+				throw new SkipException('the server refuses CONFIG SET');
+			}
+			
+			foreach(['destroy', 'readThenDestroy', 'startFresh'] as $case)
+			{
+				$service = $services[$case] = $this->service(session: $journey)->asHttp($ids[$case]);
+				try
+				{
+					if($case === 'readThenDestroy')
+					{
+						$read = $service->get('user');
+					}
+					
+					if($case === 'startFresh')
+					{
+						$service->startFresh();
+					}
+					else
+					{
+						$service->destroy();
+					}
+				}
+				catch(Throwable $exception)
+				{
+					$failed[$case] = $exception->getMessage();
+				}
+			}
+		}
+		// each step is restored also when the one before it threw
+		finally
+		{
+			try
+			{
+				$admin->config('SET', 'maxmemory', (string)($limit['maxmemory'] ?? '0'));
+			}
+			finally
+			{
+				try
+				{
+					$admin->config('SET', 'maxmemory-policy', (string)($policy['maxmemory-policy'] ?? 'noeviction'));
+				}
+				finally
+				{
+					$admin->close();
+				}
+			}
+		}
+		
+		foreach($services as $case => $service)
+		{
+			$freshId = (string)$service->getId();
+			if($freshId === $ids[$case]
+				|| $service->cookies !== [$freshId]
+				|| (int)$client->exists(self::PREFIX . ':' . $ids[$case]) !== 0
+				|| (int)$client->exists(self::PREFIX . ':' . $ids[$case] . ':retired') !== 1)
+			{
+				return false;
+			}
+		}
+		
+		return $controlRead === ['id' => 42]
+			&& $recorded === 1
+			&& $failed === []
+			&& count($services) === 3
+			&& $read === ['id' => 42];
+	}
+	
+	/**
 	 * RULE: isRetired() answers from what the request has seen and starts
 	 * nothing; under the php handler it is always false.
 	 * Falsify: start the session in isRetired().
@@ -373,15 +624,17 @@ class RetiredId extends Test
 	 * A session service whose sent cookies are recorded instead of sent;
 	 * bindJson() starts the json store on a given id the way startJson()
 	 * does for an id from the request's cookie (on the CLI start() never
-	 * takes the json branch)
+	 * takes the json branch), asHttp() lets start() run as for an http
+	 * request that presents the given id
 	 */
 	protected function service(
 		string $handler = SessionService::HANDLER_JSON,
+		array $session = [],
 	): SessionService
 	{
 		$config = new ArrayObject([
 			'cookies' => ['prefix' => null],
-			'session' => [
+			'session' => $session + [
 				'handler' => $handler,
 				'cookie_name' => 'session',
 				'prefix' => self::PREFIX,
@@ -399,16 +652,45 @@ class RetiredId extends Test
 			 */
 			public array $cookies = [];
 			
+			/**
+			 * The id the request presents, see asHttp()
+			 */
+			protected ?string $cookieId = null;
+			
 			public function bindJson(
 				string $sessionId,
+				?Handler $handler = null,
 			): Handler
 			{
-				$this->jsonHandler = $this->createJsonHandler();
+				$this->jsonHandler = $handler ?? $this->createJsonHandler();
 				$this->jsonHandler->open($sessionId);
 				$this->store = new Json($this->jsonHandler);
 				$this->started = true;
 				
 				return $this->jsonHandler;
+			}
+			
+			public function asHttp(
+				string $cookieId,
+			): static
+			{
+				$this->cookieId = $cookieId;
+				$this->request = new class extends Request
+				{
+					#[Override]
+					public function isCli(): bool
+					{
+						return false;
+					}
+				};
+				
+				return $this;
+			}
+			
+			#[Override]
+			protected function readSessionId(): ?string
+			{
+				return $this->cookieId;
 			}
 			
 			#[Override]
@@ -445,6 +727,128 @@ class RetiredId extends Test
 		);
 		
 		return $handler->open($sessionId);
+	}
+	
+	/**
+	 * A handler whose connection never has a client: the session Redis
+	 * cannot be reached
+	 */
+	protected function unreachableHandler(): Handler
+	{
+		$connection = new class($this->connectionConfig) extends Connection
+		{
+			#[Override]
+			public function getClient(): ?RedisClient
+			{
+				return null;
+			}
+		};
+		
+		return new Handler(
+			$connection,
+			$connection,
+			self::PREFIX,
+			new ArrayObject([
+				'lifetime' => 60,
+			]),
+		);
+	}
+	
+	/**
+	 * A handler on a connection that the store's $afterMove step can break
+	 * right after its rename() has run: the connection's getClient() then
+	 * throws as a lost connection does
+	 */
+	protected function breakingHandler(): Handler
+	{
+		$connection = new class($this->connectionConfig) extends Connection
+		{
+			public bool $broken = false;
+			
+			#[Override]
+			public function getClient(): ?RedisClient
+			{
+				if($this->broken === true)
+				{
+					throw new RedisException('Connection lost');
+				}
+				
+				return parent::getClient();
+			}
+		};
+		$connection->connect();
+		
+		$config = new ArrayObject([
+			'lifetime' => 60,
+		]);
+		
+		$store = new class($connection, $connection, self::PREFIX, $config) extends RedisStore
+		{
+			public ?Closure $afterMove = null;
+			
+			#[Override]
+			public function rename(
+				string $sessionId,
+				string $newSessionId,
+				?string $activityKey = null,
+			): int
+			{
+				$moved = parent::rename($sessionId, $newSessionId, $activityKey);
+				if($this->afterMove !== null)
+				{
+					($this->afterMove)();
+				}
+				
+				return $moved;
+			}
+		};
+		$store->afterMove = static function() use ($connection): void
+		{
+			$connection->broken = true;
+		};
+		
+		$handler = new class($connection, $connection, self::PREFIX, $config) extends Handler
+		{
+			public function useStore(
+				RedisStore $store,
+			): static
+			{
+				$this->store = $store;
+				
+				return $this;
+			}
+			
+			/**
+			 * Mends the connection the store broke
+			 */
+			public function mend(): void
+			{
+				$this->connection->broken = false;
+			}
+		};
+		
+		return $handler->useStore($store);
+	}
+	
+	/**
+	 * A connection of its own to the test server, for a rule that fills its
+	 * memory: skips the rule unless TESTS[EXCLUSIVE_SERVERS] allows it
+	 */
+	protected function exclusiveAdmin(): Connection
+	{
+		if($this->config->getPath(['tests_options', 'exclusive_servers']) !== true)
+		{
+			throw new SkipException('fills the server\'s memory: set TESTS[EXCLUSIVE_SERVERS] = yes'
+				. ' in ci/.env, only for a server nobody else uses');
+		}
+		
+		$admin = new Connection($this->connectionConfig);
+		if($admin->connect() === false)
+		{
+			throw new SkipException('redis is not available.');
+		}
+		
+		return $admin;
 	}
 	
 	protected function sessionId(): string

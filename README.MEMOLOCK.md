@@ -55,6 +55,34 @@ cluster-wide. The queue (Pub/Sub) connection must be a standalone `redis`
 connection pointed at a node of **the same cluster** (a classic PUBLISH never
 reaches a different Redis instance); see README.CACHE.md for the configuration.
 
+**Keys and channels:** a lock is the key `<prefix>:<id>:lock`; its release
+is published on `memolock:<sha256>`, the SHA-256 of `<prefix>:<id>:channel`.
+The hash keeps what the lock guards (a session id, a cache key) out of the
+channel's name, so a casual listener does not read it there; a listener
+who guesses a name can still hash it and match the channel. The release
+runs at the memory limit too (`allow-oom`): a lock left to its TTL there
+would stall its waiters. A Redis command that timed out closes its
+connection before the next one is sent, so its late reply is never read as
+another command's answer; a lock whose `SET NX` timed out is not taken as
+held - it may exist on the server and expires by its TTL.
+
+**How a waiter waits:** it subscribes to the lock's channel first and looks
+at the lock after, so a release published between its first look and its
+subscription is seen at once instead of waited out. A message on the
+channel only wakes it: it looks at the lock again and, while another
+process still holds it (its holder, or one that took it over meanwhile),
+waits on for what is left of the same time - a stray `PUBLISH` neither
+ends the wait nor lets a cache waiter compute. A crashed holder never
+publishes, so no wait runs much past the TTL the lock had at the last look.
+After every wait the queue connection is closed, so a connection that may
+hold an unread reply is never used again; the next wait of the same process
+connects anew (a TCP connect and a `SELECT`). Besides the `PTTL` that finds
+the lock held, a wait sends two `SUBSCRIBE` to the channel (one ahead of the
+look, and the one by which phpredis enters its read loop), a `PTTL` once
+subscribed and one for each message heard, and no `UNSUBSCRIBE`: the
+connection is closed instead. Reading or writing a lock that is free costs
+nothing more.
+
 **APCu MemoLock** is simpler - it uses a local lock with short randomized backoff
 retries. Good for per-worker caches where distributed coordination isn't needed.
 
@@ -277,8 +305,9 @@ $cache->setQueueEnabled($wasEnabled);
   what the look found.
 - `waitForAny($ids, $waitMs)` waits for the release of any lock of `$ids`
   another process holds: their PTTLs first (a lock gone needs no wait, and the
-  wait never outlasts the longest lock), then one subscription to all of their
-  channels, ended by the first publication. APCu polls with its backoff.
+  wait never outlasts the longest lock), then one wait on all of their
+  channels (see *How a waiter waits*), over once one of the locks is gone.
+  APCu polls with its backoff.
 - `releaseMany($ids)` releases this process's locks of `$ids`, telling their
   waiters, in one round trip where it can.
 

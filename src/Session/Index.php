@@ -5,10 +5,12 @@ namespace Ovos\Session;
 
 use Ovos\ArrayObject;
 use Ovos\Cache\Prefixer;
+use Ovos\Cache\Redis\Functions;
 use Ovos\Connection\RedisCommon as Connection;
 use Ovos\Exception;
 use Ovos\Session\Handler\RedisJson;
 use ArrayObject as BaseArrayObject;
+use Closure;
 use Redis as RedisClient;
 use RedisCluster as RedisClusterClient;
 use RedisException;
@@ -76,6 +78,11 @@ class Index
 	 */
 	protected bool $ensured = false;
 	
+	/**
+	 * Sends the commands (see sendOrClose()), made on first use
+	 */
+	protected ?Functions $functions = null;
+	
 	public function __construct(
 		Connection $connection,
 		string $prefix,
@@ -98,6 +105,21 @@ class Index
 	public function getClient(): RedisClient|RedisClusterClient|null
 	{
 		return $this->connection->getClient();
+	}
+	
+	/**
+	 * Sends a command of $client, which is closed when a failure may have
+	 * left a reply on its connection (see Functions::sendOrClose()): a raw
+	 * command that timed out would hand its late reply to the next one
+	 */
+	protected function sendOrClose(
+		RedisClient|RedisClusterClient $client,
+		Closure $send,
+	): mixed
+	{
+		$this->functions ??= new Functions([], $this->connection);
+		
+		return $this->functions->sendOrClose($client, $send);
 	}
 	
 	/**
@@ -149,11 +171,12 @@ class Index
 		try
 		{
 			$client->clearLastError();
-			$client->rawCommand('FT.CREATE', $this->name,
+			$schema = $this->schema();
+			$this->sendOrClose($client, fn(): mixed => $client->rawCommand('FT.CREATE', $this->name,
 				'ON', 'JSON',
 				'PREFIX', '1', $this->prefix . Prefixer::SEPARATOR_PREFIX,
-				'SCHEMA', ...$this->schema(),
-			);
+				'SCHEMA', ...$schema,
+			));
 			$error = $client->getLastError();
 		}
 		catch(RedisException|RedisClusterException $exception)
@@ -195,7 +218,7 @@ class Index
 		try
 		{
 			$client->clearLastError();
-			$info = $client->rawCommand('FT.INFO', $this->name);
+			$info = $this->sendOrClose($client, fn(): mixed => $client->rawCommand('FT.INFO', $this->name));
 		}
 		catch(RedisException|RedisClusterException)
 		{
@@ -289,7 +312,7 @@ class Index
 		try
 		{
 			$client->clearLastError();
-			$client->rawCommand('FT.DROPINDEX', $this->name);
+			$this->sendOrClose($client, fn(): mixed => $client->rawCommand('FT.DROPINDEX', $this->name));
 			$dropped = $client->getLastError() === null;
 		}
 		catch(RedisException|RedisClusterException)
@@ -568,7 +591,7 @@ class Index
 		try
 		{
 			$client->clearLastError();
-			$reply = $client->rawCommand($command, $this->name, ...$arguments);
+			$reply = $this->sendOrClose($client, fn(): mixed => $client->rawCommand($command, $this->name, ...$arguments));
 			$error = $client->getLastError();
 		}
 		catch(RedisException|RedisClusterException $exception)

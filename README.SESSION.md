@@ -53,8 +53,8 @@ Request C → get('basket.products')       → waits (Pub/Sub) only for THAT val
 | Key | Content |
 |---|---|
 | `<prefix>:<sid>` | RedisJSON document, sliding `PEXPIRE` = `session.lifetime` |
-| `<prefix>:<sid>:<path>:lock` | per-value MemoLock lock (only while held) |
-| `<prefix>:<sid>:<path>:channel` | Pub/Sub release channel (not a key) |
+| `<prefix>:<sid>:<path>:lock` | per-value MemoLock lock (only while held); the segments of `<path>` are joined with dots, a dot or a backslash inside a segment escaped with a backslash (`['a.b']` → `a\.b`), so two paths never share a lock |
+| `memolock:<sha256>` | Pub/Sub release channel (not a key): the SHA-256 of `<prefix>:<sid>:<path>:channel`, which keeps the session id and the path out of the channel's name; a listener who guesses them can still hash them and match the channel |
 | `<prefix>:<sid>:retired` | retired mark of a destroyed or renamed id, lives `RedisJson::RETIRED_SECONDS` (300 s); writes to the id are dropped while it exists; after a rename it holds the new id |
 | `<prefix>:activity` | sorted set `sid → last activity` (active-user counting) |
 
@@ -88,7 +88,7 @@ session:
     save_handler: redis
     save_path: !ENV SESSION[SAVE_PATH]
     locking_enabled: 1        # phpredis: redis.session.locking_enabled
-  connection:                 # json handler storage (+ flush() for both)
+  connection:                 # json handler storage (the php handler's is the save_path)
     host: !ENV SESSION[HOST]
     port: !ENV SESSION[PORT]
     database: !ENV SESSION[DATABASE]
@@ -103,10 +103,16 @@ phpredis save handler and becomes `redis.session.<key>`
 when the service is built, so a typo never goes unnoticed. phpredis's
 session locking is off unless `locking_enabled: 1` is set.
 
+A `lifetime` below 1 second or past 10^15 seconds throws when the json
+handler is built: Redis could not apply it as an expiration.
+
 Requirements: the RedisJSON module (bundled with Redis 8) on the session
 Redis; the Lua write functions pass multiple keys (the document, its
 retired mark and the value-lock keys), so on a Redis Cluster the prefix
-must carry a `{hash-tag}`.
+must carry a `{hash-tag}`. The session Redis must be reachable by trusted
+applications only: another Redis user that may load functions or publish
+can replace the session functions or wake waiting requests - give such a
+user no `FUNCTION` and no Pub/Sub rights.
 
 Cookie notes: with `session.cookie_lifetime > 0` the cookie is re-sent on
 every request, so its expiry **slides together with the document TTL**
@@ -139,14 +145,67 @@ $session->has('user.verified');
 $session->remove('console_auth');                    // whole namespace
 $session->increment('stats.views');                  // atomic, no lock needed
 
-// INTEGER segments address json array elements (array path form only -
-// numeric strings and dotted-string paths stay object keys):
+// INTEGER segments address list elements (array path form only -
+// numeric strings and dotted-string paths stay map keys):
 $session->get(['recent.views', 0]);                  // first list entry
 $session->set(['items', 2], $patched);               // existing element
+
+// on a map, an integer segment is the key of its digits - a PHP array
+// keyed by ids is stored as a map:
+$session->set('seen', [10 => 'a', 20 => 'b']);
+$session->get(['seen', 10]);                         // 'a'
 ```
 
+An integer segment is exact over the whole PHP integer range, from
+`PHP_INT_MIN` to `PHP_INT_MAX`: on a map, 2^53 and 2^53 + 1 are two keys
+with their lock of their own. As a list index, an integer no list can
+reach (past 2^53, negative) is outside the list like any other: a read
+finds nothing, a write throws as described below.
+
 Arrays are never *created* by index - build lists with `append()`, then
-address their elements with integer segments.
+address their elements with integer segments. A list with entries is
+never replaced by a write below it: a string segment below the list, or
+an integer that is not one of its elements, throws an `Ovos\Exception`
+that names the path and where the list is, and nothing is changed. A
+scalar or an empty list in the way is replaced by the maps the path
+needs; an integer segment there, as below a missing value, makes the map
+key of its digits (`set(['e', 0], 'x')` on an empty list stores
+`{"0": "x"}`). A `remove()` of such a path removes nothing.
+
+The document's root is always a map: `set([], [])` (or an empty
+`ArrayObject`) writes the empty map, a list with entries as the root
+throws. A path segment cannot start with a space: RedisJSON drops leading
+spaces from a key in a path, so the path would address another key -
+every call that takes such a path throws. Keys that start with a space
+inside a value written whole are kept as they are. JSON carries only
+UTF-8: a path segment that is not UTF-8, and a key that is not UTF-8
+inside a value, throw an `Ovos\Exception` that names the path (its bytes
+past ASCII shown as `\xNN`) before anything is sent. A string *value*
+that is not UTF-8 is stored, as a leaf (see Value encoding).
+
+A write never passes for done when it did not happen. It throws an
+`Ovos\Exception`, and changes nothing, when:
+
+- the value and its path would nest deeper than RedisJSON keeps: 127
+  containers, the root map and the maps of the path included - refused
+  before anything is sent; so is a value that never ends (an array that
+  holds a reference to itself, a `Storable` among its own fields, a
+  `JsonSerializable` whose form is again a new one of its kind);
+- the path names `__class` or `__php_serialized__` inside a stored object
+  (see Value encoding);
+- `increment()` is given an infinite or undefined number (`INF`, `NAN`) -
+  refused before anything is sent - or the result would leave the range
+  of numbers (an integer past 2^63 - 1, a float past its largest value):
+  the value stays as it was;
+- Redis does not do the write, or hands back an error reply for it;
+- the call reaches no server: there is no connection, or the function
+  library could not be loaded.
+
+An error phpredis raises itself - `OOM` at the memory limit, a read
+timeout - arrives as its `RedisException` instead. A write to an ended id is still dropped without
+an exception (see below). A call that took the connection's read timeout
+closes the connection, so its late reply is never read as the next
+call's answer.
 
 Lifecycle, handler-agnostic like the rest of the path API:
 
@@ -164,6 +223,14 @@ dropped `increment()` or `append()` returns `null`, and `update()` returns
 the new value without storing it. `regenerateId(false)` keeps the old id
 writable.
 
+An id that holds nothing - no document and no mark - is ended without a
+mark: a cookie can name any id, and ending one must not leave a key
+behind. A `destroy()` of a session that was never written therefore
+refuses nothing afterwards; a request still running on that id that
+writes starts a session there. The id a regeneration moved a session to
+is marked all the same when it is ended, written or not, because the
+request that moved there may still write to it.
+
 `destroy()` also ends the id that replaced its own. When another request
 has already given the session a new id, a logout from a request still on
 the old id ends the new id too, and the one after that, up to
@@ -173,7 +240,9 @@ successor only while its retired mark exists (five minutes), and
 `regenerateId(false)` leaves no mark, so a copy made that way is not found.
 Someone who holds a session's previous id can, within those five minutes,
 end the session by a logout - nothing more: the new id cannot be read
-through the old one. If the session cannot be ended, `destroy()` throws.
+through the old one. If the session cannot be ended, `destroy()` throws,
+also when the session Redis cannot be reached; `startFresh()` throws the
+same way. A logout never passes for done when it did not happen.
 
 `startFresh()` is for a request that wants to begin a session, a login, and
 finds its id ended (`isRetired()`): it continues on a fresh, empty id and
@@ -206,6 +275,16 @@ if($session->regenerateId() === false && $session->isRetired())
 	// another request ended this id: store nothing here
 }
 ```
+
+The move is one call, and the activity set changes in it: the old id
+leaves the count, the new id of a moved session enters it. Nothing
+follows that call, so once it has run, `regenerateId()` answers `true`
+and sends the new id in the cookie. When the session Redis cannot be
+reached, or the call fails, `regenerateId()` throws instead of answering:
+the request keeps its old id and no cookie is sent. Without a reply -
+a read timeout, a connection lost while the call ran - the move may have
+run all the same; the old id is then ended, and the browser keeps it
+until a request on it calls `startFresh()` or `destroy()`.
 
 What the mark cannot do:
 
@@ -263,15 +342,22 @@ lock: the Lua side checks the lock keys in the same atomic step as the
 write and refuses while one is held; the writer then waits for ONE
 release and retries - regardless of locks on the retry (availability
 over strictness, the lock TTL bounds the wait). Your own locks never
-block you.
+block you. A lock is your own only while its key holds the token your
+request took it with: a lock that expired and was taken by another
+request, or one `getLocked()` went ahead without after its wait ran out,
+is not - reads and writes wait for its holder like any other request's,
+and `releaseLock()` leaves it alone and answers `false`.
 
 ![Per-value locks — a waiting reader woken by Pub/Sub, and the atomic write guard](docs/session/locking.png)
 
-**Locks are hierarchical**: a lock on `basket` (or the whole session, the
-`[]` root path) also covers `basket.products` - descendant reads and lock
-acquisitions wait for it. The inverse direction is intentionally not
-covered: reading `basket` while only `basket.products` is locked returns
-a snapshot without waiting (descendant locks cannot be enumerated).
+**Locks are hierarchical**: a read, a write or a lock of a path waits
+for the locks of the path itself, of each of its parents and of the root
+(`[]`, the whole session) - a lock on `basket` covers `basket.products`.
+It never waits for what lies below the path: reading, replacing or
+removing `basket` while only `basket.items.p42` is locked goes ahead
+without waiting (descendant locks cannot be enumerated). So lock at the
+level you replace: code that replaces a whole value and code that
+changes a part of it should both lock the whole value (see *A basket*).
 
 ### List appends: append()
 
@@ -297,6 +383,17 @@ values:
 $values = $session->getMany(['user.locale', 'basket.count', 'console_auth']);
 // ['user.locale' => 'de', 'basket.count' => 3, 'console_auth' => [...]]
 ```
+
+Two different paths that would share a key of the answer - `['a.b']` and
+`['a', 'b']` - throw an `Ovos\Exception` before anything is read; the same
+path given twice is read once, under its one key.
+
+`getMany()` reads once none of its paths is covered by another request's
+lock (on the path, a parent or the root), waiting for each such lock in
+turn. All of its waits share the budget of a single `get()` - at most
+`wait_attempts` waits, one that ended with a release included, the window
+halved after one that ran out - not one budget per path; once it is used
+up, `getMany()` reads anyway.
 
 ### Magic accessors (json handler)
 
@@ -324,6 +421,11 @@ trip per magic step - new code should prefer the path API
 exactly one; `$node->child('key')` forces traversal without the peek
 (e.g. to call `increment()` on an existing counter).
 
+On a Node, `$node[] = $value` is `append()`: the value goes to the end of
+the list at the Node's path, a missing value or a map in the way becomes
+a list as `append()` makes it, and the root throws as `append()` does. It
+never writes a key `""`.
+
 > **The truthiness landmine.** Because a missing value is a Node and PHP
 > objects are always truthy, `if($session->neverSet)` is **true** under
 > `json` but false under `php`. `isset()` and `??` behave identically
@@ -331,6 +433,273 @@ exactly one; `$node->child('key')` forces traversal without the peek
 > write `if(isset($session->flag))`, `$session->flag ?? false`, or use
 > the path API (`$session->get('flag')` returns real `null`). This is
 > the sharpest migration caveat after write-through.
+
+## Use cases
+
+Every example uses the path API, so it runs under both handlers; what is
+said about locks, round trips and ended ids applies to `json`.
+
+### Login
+
+Change the id first, then store who signed in. A request whose id another
+request has ended (a logout in a second tab) cannot take a new id; it
+starts on a fresh one:
+
+```php
+if($session->regenerateId() === false && $session->isRetired())
+{
+	// the id was ended elsewhere: begin on a fresh, empty id
+	$session->startFresh();
+}
+
+$session->set('user', [
+	'id' => $user->id,
+	'email' => $user->email,
+	'verified' => true,
+]);
+```
+
+Later requests read only what they need: `$session->get('user.id')` is
+one round trip and loads nothing else.
+
+### Logout
+
+`destroy()` throws when the session could not be ended, so "signed out"
+is only shown when it happened:
+
+```php
+try
+{
+	$session->destroy();
+}
+catch(Throwable $exception)
+{
+	// the session is still there: say so and let the user try again
+	return $this->error('Not signed out, please try again.');
+}
+```
+
+### A basket
+
+Store the lines as a map with one key per product, and plain arrays and
+scalars inside. Each line can then be read, changed and removed by its
+path, and two requests that change different lines do not wait for each
+other:
+
+```php
+$line = ['basket', 'items', 'p' . $productId];
+
+// add one piece: lock, read, write and unlock in one call
+$session->update($line, function(mixed $current) use($productId, $price): array
+{
+	return [
+		'id' => $productId,
+		'price' => $price,
+		'quantity' => ($current['quantity'] ?? 0) + 1,
+	];
+});
+
+// a counter needs no lock
+$session->increment('basket.count');
+
+// one line, without loading the others
+$quantity = $session->get(['basket', 'items', 'p' . $productId, 'quantity']);
+
+// remove one line; remove the basket after the order
+$session->remove($line);
+$session->remove('basket');
+```
+
+A key such as `p42` reads better in Redis than a bare number, and it can
+never be taken for a list index. A map keyed by integers works too
+(`['basket', 'items', 42]` addresses the key `"42"` of a map), but a list
+of lines does not suit a basket: removing one entry moves the entries
+after it.
+
+Lock at the level you replace. A lock on one line makes other requests
+wait for that line and for everything below it; a request that replaces
+or removes the whole `basket` does not wait for it. Code that empties the
+basket and code that changes a line should both go through
+`update('basket', ...)` when they can run at the same time.
+
+### Counters and limits
+
+`increment()` is one atomic call and returns the new value:
+
+```php
+$failures = $session->increment('login.failures');
+
+if($failures !== null && $failures >= 5)
+{
+	return $this->error('Too many attempts.');
+}
+
+// after a successful login
+$session->remove('login.failures');
+```
+
+`null` means the id has ended and nothing was counted.
+
+### Recently viewed
+
+A list that keeps its newest entries, without a lock and without reading
+it first:
+
+```php
+$session->append('recent.products', $productId, limit: 20);
+
+$recent = $session->get('recent.products') ?? [];
+$latest = $session->get(['recent.products', 0]);
+```
+
+### Messages for the next page
+
+Take the messages and empty the list in one locked step, so that two
+parallel requests never show the same message twice:
+
+```php
+// the request that causes the message
+$session->append('flash', ['type' => 'success', 'text' => 'Saved.']);
+
+// the page that shows them
+$messages = $session->getLocked('flash') ?? [];
+$session->set('flash', []);   // writes, unlocks and wakes waiting readers
+```
+
+### A form in several steps
+
+Each step writes its own part; the last step reads all parts in one
+round trip and clears the namespace:
+
+```php
+$session->set('signup.account', $accountData);
+$session->set('signup.address', $addressData);
+
+$parts = $session->getMany(['signup.account', 'signup.address', 'signup.consent']);
+
+if($parts['signup.consent'] === null)
+{
+	return $this->redirect('/signup/consent');
+}
+
+$this->createAccount($parts['signup.account'], $parts['signup.address']);
+$session->remove('signup');
+```
+
+### Parallel requests of one page
+
+A page that fires several requests at once is where the two handlers
+differ most. Under `php` they run one after another; under `json` only
+requests that need the same locked value wait:
+
+```php
+// request 1: a slow export, holds one value
+$export = $session->getLocked('export.state');
+// ... seconds of work ...
+$session->set('export.state', ['done' => true, 'file' => $file]);
+
+// request 2, at the same time: not held up by request 1
+$locale = $session->get('user.locale');
+
+// request 3, at the same time: waits for request 1, then reads its result
+$state = $session->get('export.state');
+```
+
+A lock lives `lock_ttl_ms` at most. Work that takes longer than that
+should store its progress with plain `set()` calls instead of holding a
+lock for the whole time.
+
+### Objects
+
+Prefer arrays and scalars: they are stored as readable JSON, can be read
+by path and can be indexed. Three kinds of objects are stored too, each
+as a readable map that names its class under `__class`, and come back as
+objects: dates, enum cases and objects whose class implements
+`Ovos\Session\Storable`, `Ovos\Url` among them. Any other object is
+refused with an `Ovos\Exception` that names the path and the class,
+before anything is written (see Value encoding).
+
+A class of the application's own implements `Storable` with two methods:
+`toSession()` gives the object's state as data, and `fromSession()`
+builds the object again from that data. The data comes from storage, so
+`fromSession()` checks it and throws for anything it cannot build from;
+a read then gives the stored map instead of an object. The objects inside
+the data (the date below) arrive already built:
+
+```php
+use Ovos\Exception;
+use Ovos\Session\Storable;
+
+final class Cart implements Storable
+{
+	public function __construct(
+		public readonly array $items = [],
+		public readonly ?DateTimeImmutable $checkedOut = null,
+	)
+	{
+	}
+	
+	public function toSession(): array
+	{
+		return [
+			'items' => $this->items,
+			'checkedOut' => $this->checkedOut,
+		];
+	}
+	
+	public static function fromSession(
+		array $data,
+	): static
+	{
+		$checkedOut = $data['checkedOut'] ?? null;
+		if(is_array($data['items'] ?? null) === false
+			|| ($checkedOut !== null && $checkedOut instanceof DateTimeImmutable === false))
+		{
+			throw new Exception('A cart holds its items and when it was checked out.');
+		}
+		
+		return new static($data['items'], $checkedOut);
+	}
+}
+
+$session->set('cart', new Cart(['A-1' => 2]));
+$session->get('cart');                   // a new Cart
+$session->get('cart.items.A-1');         // 2: the fields are readable by path
+$session->set('cart.items.B-7', 1);      // and writable: the next read builds
+                                         // a Cart with both items
+
+$session->set('order.placed', new DateTimeImmutable());   // a date
+$session->set('order.placed', time());   // the same as an indexable number
+```
+
+The class is loaded by its name when a read meets it, so a `Storable`
+stored by one request is built in another that has not used the class
+yet; an anonymous class has no name to load and is refused. A read builds
+a new object every time: a change to it is stored by `set()`.
+
+The `php` handler stores objects as PHP serializes them, every class
+alike; a `Storable` class works under both handlers.
+
+### Who is online
+
+```php
+$online = $session->countActive();          // last 5 minutes
+$today = $session->countActive(86400);
+
+// with the index: the sessions of signed-in users
+$signedIn = $session->index()?->count('@authenticated:{true}');
+```
+
+### What a call throws
+
+| Situation | What the caller gets |
+|---|---|
+| a write below a list with entries, a value nested too deep, `INF`/`NAN`, an increment past the range of numbers, a path segment starting with a space | `Ovos\Exception`, nothing changed |
+| a write that reached no server: no connection, the function library not loaded | `Ovos\Exception`, nothing changed |
+| two paths of one `getMany()` that share a key of the answer | `Ovos\Exception`, nothing read |
+| the memory limit (`OOM`), a read timeout | phpredis' `RedisException` |
+| a logout or an id change that could not be done | an exception, never a silent success |
+| a write to an id that another request ended | no exception: the write is dropped, `increment()` and `append()` return `null`, `isRetired()` turns `true` |
 
 ## Journey: timeline and navigation path
 
@@ -353,11 +722,22 @@ $session->getJourney();
 Appends are atomic (`JSON.ARRAPPEND` + trim in one server-side function)
 and the array is capped at `journey.limit` entries.
 
+The record `journey.requests` makes when the session starts is the one
+journey write that cannot fail a request: when it cannot be written - at
+the memory limit, without a connection - the request goes on without it,
+as with the journey off. `addRequest()` and `addAction()` called by the
+application throw like any other write.
+
 ## Active users
 
-Every request that touches the session stamps `<prefix>:activity`
-(piggybacked on the TTL slide - no extra round trip). Counting is one
-`ZCOUNT`:
+Every request that touches a session with a document stamps
+`<prefix>:activity` (in the same call as the TTL slide - no extra round
+trip). An id with nothing stored is not stamped, so a stream of requests
+with new cookie ids adds nothing to the set: a session counts from the
+write that creates its document, which costs one more call when the
+request's touch came before it. An ended id is not stamped again: a
+request still running on it after a logout does not count it back in.
+Counting is one `ZCOUNT`:
 
 ```php
 $session->countActive();      // sessions active in the last 5 minutes
@@ -375,9 +755,10 @@ creates carries a TTL by construction:
 
 - the **document**: every write function (`session_set` / `session_increment`
   / `session_append` / `session_remove` / `session_rename`) ends with
-  `PEXPIRE lifetime`, and the once-per-request `touch()` slides it on reads
-  too - a session lives exactly `lifetime` past its last activity, then
-  Redis expires it;
+  `PEXPIRE lifetime`, a write that creates the document sets it in the same
+  call, and the once-per-request `session_touch` slides it on reads too - a
+  session lives exactly `lifetime` past its last activity, then Redis
+  expires it;
 - **locks**: always `SET ... PX lock_ttl_ms` - a crashed holder's lock
   self-collects within milliseconds;
 - the **retired mark** of a destroyed or renamed id: set with a lifetime of
@@ -402,16 +783,155 @@ reasonable compromise (short-lived cache entries are evicted long before
 day-long sessions), but it also evicts the five-minute retired marks long
 before the sessions (see the lifecycle part above).
 
+At the memory limit under `noeviction`, a logout still gets through:
+ending an id (`session_end`), removing a value (`session_remove`), the
+touch of a request (`session_touch`) and the release of a lock run there
+(the functions carry `allow-oom`, and the libraries must have been loaded
+before the limit was reached); writes that add values are refused:
+`set()`, `increment()` and `append()` throw phpredis' `RedisException`
+(`OOM`). What runs there grows nothing for an id with nothing stored: its
+touch stamps no activity, and ending it writes no mark - except for an id
+a regeneration's mark names, at most one mark for each such mark. With
+`journey.requests` on, the record of the request is refused there too,
+and the request goes on without it, so a logout gets through the service
+as well.
+
+## Clearing all sessions
+
+```bash
+php cli.php system sessions clear   # Session::flush()
+```
+
+ends every session of the project and deletes nothing else: it deletes by
+key prefix, a few hundred keys at a time (`SCAN` with `MATCH`, then
+`UNLINK`), never the whole database.
+
+- `json`: every key under `<prefix>:` on the `connection`: the documents,
+  the value locks, the retired marks and the activity sorted set (see the
+  storage layout). A search index stays; it holds no documents then and
+  takes in the new ones as they are written. Without a `connection` block
+  the command throws.
+- `php` with the phpredis save handler (`save_handler: redis`): the keys
+  phpredis writes under the prefix of each entry of `save_path`,
+  `<prefix><id>` and `<prefix><id>_LOCK`, on the server and in the
+  database that entry names. A key whose name after the prefix holds a
+  `:` is no session of that prefix and stays: under the prefix `APP:`,
+  `APP:SHOP:<id>` belongs to another project. The
+  prefix is read as phpredis reads it: the `prefix` option, URL-decoded,
+  exactly as written, because phpredis puts the session id right behind
+  it (`prefix=MYAPP_SESSION:` gives `MYAPP_SESSION:<id>`); without the
+  option it is `PHPREDIS_SESSION:`. The `connection` block plays no part
+  here. The servers are read in the forms phpredis connects with:
+  `tcp://`, `tls://` or `ssl://` and a host, a host without a scheme
+  (`//host:port`, or `host:port`, whose options follow a `/`:
+  `host:port/?prefix=...`), and a socket (`unix:///path`, `unix:/path`,
+  `/path`). A `save_path` with an entry whose `prefix` is empty (the keys
+  are then bare session ids) or that names its server in any other form
+  (a host name without a port included) stops the command before
+  anything is deleted.
+- `php` with any other save handler (`files`, `rediscluster`, none set):
+  nothing is cleared, and the command reports an error.
+
+The command reports "Sessions cleared." only when every key it was to
+delete is gone, and "Error clearing sessions." otherwise. A request running
+at that moment may write its session back with its next write; the
+phpredis save handler with `locking_enabled: 1` skips the write-back of a
+request whose lock key is gone.
+
+A prefix is only the beginning of a key name: a project that shares a
+database with other projects gives its sessions a prefix of its own. The
+json handler puts the colon behind the prefix itself; a phpredis prefix
+ends with one as well, because with `prefix=APP` the keys of `APP2:...`
+start with it too. On one database, no project's prefix may start with
+the prefix of a json project followed by a `:` (`APP` beside
+`APP:SHOP`): the json handler clears every key under `<prefix>:`, so
+clearing `APP` would end the sessions of `APP:SHOP` as well.
+
+After an upgrade that changes the stored form of the sessions, run the
+command once, after the new code is live: a request served by the old
+code still writes the old form.
+
 ## Value encoding
 
-- scalars, lists, maps → plain JSON, readable per-path
-- non-UTF-8 (binary) strings → an opaque serialized leaf (JSON cannot
-  carry them); transparently restored on read
-- `ArrayObject` (incl. `Ovos\ArrayObject`) → JSON **object** - stored
-  namespaces stay path-addressable; read back as a PHP **array**
-- `JsonSerializable` → its JSON form
-- any other object → an opaque serialized **leaf**
-  (`{"__php_serialized__": "..."}`) restored on read; no path access into it
+- scalars, lists, maps → plain JSON, readable by path
+- a string that is not UTF-8 (binary) → a leaf,
+  `{"__php_serialized__": "<base64>"}` (JSON cannot carry it), read back
+  as the same string
+- `ArrayObject` (incl. `Ovos\ArrayObject`) and `stdClass` → a JSON
+  **object**, readable by path, read back as a PHP **array**
+- `JsonSerializable` → the value its `jsonSerialize()` returns, asked
+  once and stored by these same rules (its keys escaped, its objects
+  stored as their kind is or refused), read back as that value is; a
+  `jsonSerialize()` that returns the object itself is refused
+- `Storable` → its fields beside its class name:
+  `{"__class": "Ovos\\Url", "components": ["account", "orders"], "locale": null, "relative": false}`
+- `DateTimeImmutable`, `DateTime` →
+  `{"__class": "DateTimeImmutable", "time": "2026-07-06T12:34:56.123456+02:00", "timezone": "Europe/Vienna"}`:
+  ISO 8601 with microseconds, and the zone's name, abbreviation or offset
+  (`+05:30`); read back as exactly that class with the same instant and
+  zone. A subclass of either is stored, and read back, as the one it
+  extends
+- an enum case → `{"__class": "App\\Status", "case": "Active"}`, by its
+  name, a backed case too
+- any other object, a closure, a resource → refused: `Ovos\Exception`,
+  naming the path and the class, before anything is sent
+
+A read builds the objects again, the innermost first: a map whose
+`__class` names a class that implements `Storable` becomes
+`TheClass::fromSession($fields)`, the fields being the map without
+`__class`. A class that is not loaded yet is loaded by its name, but only
+a name made of class name characters reaches the autoloader. A map that
+builds nothing reads back as the stored map, `__class` included: a name
+that is no string, no class name or no class, a class whose loading
+throws (in the autoloader or in a file it includes), a class that does
+not implement `Storable`, fields its `fromSession()` throws for, a date
+or an enum case that does not hold. `Ovos\Url::fromSession()` throws for
+components that would take the URL to another site: an empty component
+beside others, a `/`, a `\` or a control character in a component, and a
+`:` in the first component of a relative `Url`; the `Url` of a browser's
+request holds none of these. Nothing else is instantiated, and nothing
+in a session is unserialized into an object: `unserialize()` reads only
+the string leaf, only a payload that is one serialized string, with no
+class allowed; any other leaf reads back as the stored map.
+
+A stored array may hold any keys, `__class` and `__php_serialized__`
+included (a form field `address[__class]`, a decoded JSON body). Such a
+key is stored with a `~` in front; a key that is one of the two with `~`s
+in front gets one more, and every read takes one off. So
+`['__class' => 'Ovos\Url']` is stored as `{"~__class": "Ovos\\Url"}` and
+`['~__class' => 1]` as `{"~~__class": 1}`. Every other key is stored as
+it is, and only the library writes the two keys bare, so every array
+reads back exactly as it was written, builds no object and reads no leaf,
+also when the key is written by its path (`set('form.__class', ...)`).
+Paths follow the same rule: `get('form.__class')` reads the
+application's key, and on a stored object `get('cart.__class')` gives
+`null`. A stored object's map keeps the two keys to itself: a write by
+path that names either of them inside a stored object
+(`set('cart.__class', ...)`, `increment()`, `append()`, a Node's write)
+throws an `Ovos\Exception` and changes nothing, checked in the same step
+as the write; the object is changed through its other fields, or written
+whole. A stored map that holds one of the two keys both bare and with one
+`~` in front (a planted one, or a binary string's leaf that a write by
+path reached into) builds nothing and reads back with its keys as they
+are stored, `~` included, so neither value is lost. The documents an index search returns (see below) are the stored
+JSON: objects as their maps, escaped keys with their `~`.
+
+Upgrading from a version that stored objects as serialized leaves:
+
+- a leaf of an object, `{"__php_serialized__": "<base64>"}`, reads back
+  as that map until its session expires; nothing in it is unserialized;
+- an application that stores objects of its own lets their classes
+  implement `Storable`, or stores their data; until then such a write
+  throws. Dates, enum cases and `Ovos\Url` need nothing;
+- arrays stored before the upgrade hold their keys unescaped: an array
+  whose `__class` names a `Storable` class with fields that class
+  accepts is built as that object until its session expires. An
+  application that stored visitors' input as arrays in the session ends
+  the sessions at the upgrade, or makes the `fromSession()` of its
+  classes refuse what a visitor could send;
+- an `allowed_classes` key left in the config is ignored and can go.
+
+Flash messages are not affected (see the migration notes).
 
 ## Searching sessions: the RediSearch index
 
@@ -468,7 +988,14 @@ untouched until their call sites are migrated. The semantic differences:
 1. **Write-through, no write-back.** Mutating a fetched value does NOT
    persist it - `set()` it back. In-place patterns like
    `$session->auth->return_url->setLocale(null)` must become
-   read → modify → `set()`.
+   read → modify → `set()`:
+   `$url = $session->get('auth.return_url'); $url->setLocale(null);
+   $session->set('auth.return_url', $url);`. The magic read
+   `$session->auth->return_url` is a lazy Node, as for any map: its
+   `get()` builds the `Url`, and its scalar fields read as values
+   (`$session->auth->return_url->relative`).
+   Objects the application stores of its own classes implement
+   `Storable` (see Objects); any other object is refused on write.
 2. **No by-reference binding.** `$x = &$session->ns` (and lazy
    `new ArrayObject` namespace creation) becomes the path API:
    `$session->get('ns.key')` / `$session->set('ns.key', $v)` - and any
@@ -483,5 +1010,9 @@ untouched until their call sites are migrated. The semantic differences:
 6. **Truthiness**: `if($session->neverSet)` is TRUE under json (missing
    values are Node objects, and objects are truthy) - use `isset()`,
    `??` or the path API, which behave identically under both handlers.
-7. `Ovos\View\Helper\Messages` (flash messages) is already
-   handler-aware - no changes needed in views.
+7. `Ovos\View\Helper\Messages` (flash messages) works with both
+   handlers and stores each message as a map of its fields (type,
+   description, title, raw), not as an object; views still receive
+   `Message` objects - no changes needed in views. A message stored by
+   an earlier version as an object is read as such under `php`; under
+   `json` its serialized leaf is left out.

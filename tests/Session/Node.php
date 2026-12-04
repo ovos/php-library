@@ -6,6 +6,7 @@ namespace Tests\Session;
 use Ovos\ArrayObject;
 use Ovos\Connection\Redis as Connection;
 use Ovos\Container\Inject;
+use Ovos\Exception;
 use Ovos\Session\Handler\RedisJson as Handler;
 use Ovos\Session\Node as SessionNode;
 use Ovos\Test;
@@ -201,6 +202,63 @@ class Node extends Test
 		$node->list->set([1, 2, 3]);
 		
 		return json_encode($node->list) === '[1,2,3]';
+	}
+	
+	/**
+	 * RULE: $node[] = $value is an append, with the result and the exceptions
+	 * of append(): to a list, to a missing value and in place of a map alike,
+	 * and on the root it throws what append() throws; no key "" is written.
+	 * Falsify: take a null offset in offsetSet() as the key "".
+	 */
+	public function anEmptyOffsetAppends(): bool
+	{
+		$node = $this->session->node();
+		foreach(['viaAppend', 'viaOffset'] as $side)
+		{
+			$this->session->append([$side, 'list'], 'first');
+			$this->session->set([$side, 'map'], ['x' => 1]);
+		}
+		
+		$expected = [];
+		foreach(['list', 'missing', 'map'] as $name)
+		{
+			$this->session->append(['viaAppend', $name], 'a');
+			$this->session->append(['viaAppend', $name], 'b');
+			$expected[$name] = $this->session->get(['viaAppend', $name]);
+			
+			$child = $node->child('viaOffset')->child($name);
+			$child[] = 'a';
+			$child[] = 'b';
+		}
+		
+		$messages = [];
+		foreach([
+			fn(): mixed => $this->session->append([], 'a'),
+			static function() use ($node): void
+			{
+				$node[] = 'a';
+			},
+		] as $call)
+		{
+			try
+			{
+				$call();
+			}
+			catch(Exception $exception)
+			{
+				$messages[] = $exception->getMessage();
+			}
+		}
+		
+		return $expected === [
+				'list' => ['first', 'a', 'b'],
+				'missing' => ['a', 'b'],
+				'map' => ['a', 'b'],
+			]
+			&& $this->session->get(['viaOffset']) === $this->session->get(['viaAppend'])
+			&& $this->session->has(['']) === false
+			&& count($messages) === 2
+			&& $messages[0] === $messages[1];
 	}
 	
 	/**

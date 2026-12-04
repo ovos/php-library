@@ -77,7 +77,7 @@
 
 	<!-- ===== satellite: release channel ===== -->
 	<path d="M38,215 H272 L282,225 V292 L272,302 H38 L28,292 V225 Z" fill="#0d0d17" stroke="#fcee0a" stroke-width="1" stroke-dasharray="6,4"/>
-	<text x="44" y="236" font-size="11" fill="#fcee0a" font-family="Consolas, 'Courier New', monospace">&lt;prefix&gt;:&lt;sid&gt;:&lt;path&gt;:channel</text>
+	<text x="44" y="236" font-size="11" fill="#fcee0a" font-family="Consolas, 'Courier New', monospace">memolock:&lt;sha256 of the lock&gt;</text>
 	<g font-size="10" fill="#8b8ba7">
 		<text x="44" y="256">Pub/Sub release channel — not a key</text>
 		<text x="44" y="272">set() / releaseLock() PUBLISHes here</text>

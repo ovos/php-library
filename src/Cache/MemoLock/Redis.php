@@ -18,6 +18,8 @@ use RedisClusterException;
 use Throwable;
 
 use function bin2hex;
+use function hash;
+use function hrtime;
 use function implode;
 use function is_numeric;
 use function microtime;
@@ -26,6 +28,7 @@ use function max;
 use function min;
 use function random_int;
 use function array_key_exists;
+use function array_keys;
 use function array_values;
 use function is_array;
 use function sprintf;
@@ -42,6 +45,11 @@ class Redis extends MemoLock
 	public const string TYPE_LOCK = 'lock';
 	public const string TYPE_CHANNEL = 'channel';
 	public const string TYPE_FAILED = 'failed';
+	
+	/**
+	 * The fixed start of every release channel's name (see channelName())
+	 */
+	protected const string CHANNEL_PREFIX = 'memolock:';
 	
 	// Libraries
 	/**
@@ -112,6 +120,20 @@ class Redis extends MemoLock
 		return $this->connection->getClient();
 	}
 	
+	/**
+	 * The release channel of a lock: a hash of the prefixed id behind a fixed
+	 * prefix. A channel name is seen by every client that may PSUBSCRIBE, in
+	 * every database, so it must not carry the id - a session's lock id holds
+	 * its session id
+	 */
+	protected function channelName(
+		string $id,
+	): string
+	{
+		return static::CHANNEL_PREFIX
+			. hash('sha256', $this->prefixer->prefix(static::TYPE_CHANNEL, $id));
+	}
+	
 	#[Override]
 	public function getQueueLockTtlMs(): int
 	{
@@ -160,9 +182,9 @@ class Redis extends MemoLock
 		
 		try
 		{
-			$taken = $lockAndLookMany !== null
+			$taken = $this->functions->sendOrClose($client, fn(): array => $lockAndLookMany !== null
 				? $lockAndLookMany($lockKeys, $lockValues, $ttlMs)
-				: $this->setMany($client, $lockKeys, $lockValues, $ttlMs);
+				: $this->setMany($client, $lockKeys, $lockValues, $ttlMs));
 		}
 		catch(RedisException|RedisClusterException $exception)
 		{
@@ -237,9 +259,8 @@ class Redis extends MemoLock
 	
 	/**
 	 * Waits for a release of any lock of $ids another process holds (see
-	 * MemoLock::waitForAny()): their PTTLs first - a lock gone needs no wait,
-	 * and the wait never outlasts the longest lock held - then one
-	 * subscription to all of their channels, ended by the first publication
+	 * MemoLock::waitForAny()): their PTTLs first - a lock gone needs no wait -
+	 * then one wait on all of their channels (see awaitRelease())
 	 */
 	#[Override]
 	public function waitForAny(
@@ -263,7 +284,7 @@ class Redis extends MemoLock
 		
 		try
 		{
-			$remaining = $this->pttlMany($client, $lockKeys);
+			$remaining = $this->functions->sendOrClose($client, fn(): array => $this->pttlMany($client, $lockKeys));
 		}
 		catch(RedisException|RedisClusterException $exception)
 		{
@@ -272,8 +293,7 @@ class Redis extends MemoLock
 			return true;
 		}
 		
-		$channels = [];
-		$longestMs = 0;
+		$held = [];
 		foreach($remaining as $id => $remainingMs)
 		{
 			// gone: no publication will come, nothing to wait for
@@ -282,19 +302,14 @@ class Redis extends MemoLock
 				continue;
 			}
 			
-			$channels[] = $this->prefixer
-				->prefix(static::TYPE_CHANNEL, $id);
-			$longestMs = max($longestMs, (int)$remainingMs);
+			$held[$this->channelName($id)] = $lockKeys[$id];
 		}
-		if($channels === [])
+		if($held === [])
 		{
 			return true;
 		}
 		
-		return $this->waitForMessage($channels, $longestMs > 0
-			? min($waitMs, $longestMs + 25)
-			: $waitMs,
-		);
+		return $this->awaitRelease($held, $waitMs);
 	}
 	
 	/**
@@ -431,8 +446,7 @@ class Redis extends MemoLock
 		
 		$lockKey = $this->prefixer
 			->prefix(static::TYPE_LOCK, $id);
-		$channelName = $this->prefixer
-			->prefix(static::TYPE_CHANNEL, $id);
+		$channelName = $this->channelName($id);
 		$lockValue = bin2hex(random_bytes(16));
 		$queueLockTtlMs = $queueLockTtlMs ?? $this->queueLockTtlMs;
 		
@@ -448,14 +462,15 @@ class Redis extends MemoLock
 			if($lockAndLook !== null
 				&& $fetcher !== null)
 			{
-				[$lockAcquired, $look] = $lockAndLook($lockKey, $lockValue, $queueLockTtlMs);
+				[$lockAcquired, $look] = $this->functions->sendOrClose($client,
+					static fn(): array => $lockAndLook($lockKey, $lockValue, $queueLockTtlMs));
 			}
 			else
 			{
-				$lockAcquired = $client->set($lockKey, $lockValue, [
+				$lockAcquired = $this->functions->sendOrClose($client, static fn(): mixed => $client->set($lockKey, $lockValue, [
 					'NX',
 					'PX' => $queueLockTtlMs,
-				]);
+				]));
 			}
 		}
 		catch(RedisException|RedisClusterException $exception)
@@ -490,12 +505,10 @@ class Redis extends MemoLock
 		$waitTimeMs = $waitTimeJitterMs = $queueLockTtlMs;
 		for($attempt = 0; $attempt < $this->queueWaitAttempts; $attempt++)
 		{
-			// a crashed producer never publishes - never wait (much) longer
-			// than its lock can live (mirrors waitForRelease)
 			$remainingMs = 0;
 			try
 			{
-				$remainingMs = $client->pttl($lockKey);
+				$remainingMs = $this->functions->sendOrClose($client, static fn(): mixed => $client->pttl($lockKey));
 			}
 			catch(RedisException|RedisClusterException $exception)
 			{
@@ -510,11 +523,7 @@ class Redis extends MemoLock
 			}
 			else
 			{
-				$success = $this->waitForMessage($channelName,
-					$remainingMs > 0
-						? min($waitTimeJitterMs, $remainingMs + 25)
-						: $waitTimeJitterMs,
-				);
+				$success = $this->awaitRelease([$channelName => $lockKey], $waitTimeJitterMs);
 			}
 			if($success === false)
 			{
@@ -540,13 +549,13 @@ class Redis extends MemoLock
 			try
 			{
 				// check if the lock still exists
-				if($client->exists($lockKey) === 0)
+				if($this->functions->sendOrClose($client, static fn(): mixed => $client->exists($lockKey)) === 0)
 				{
 					// try to acquire a distributed lock
-					$lockAcquired = $client->set($lockKey, $lockValue, [
+					$lockAcquired = $this->functions->sendOrClose($client, static fn(): mixed => $client->set($lockKey, $lockValue, [
 						'NX',
 						'PX' => $queueLockTtlMs,
-					]);
+					]));
 					
 					if($lockAcquired)
 					{
@@ -589,58 +598,169 @@ class Redis extends MemoLock
 	}
 	
 	/**
-	 * Waits for a single publication on a channel or a timeout,
-	 * blocking the queue (pub/sub) connection for up to the given time
+	 * Waits until a lock of $lockKeys (keyed by release channel) is gone, at
+	 * most $waitMs and never much longer than the longest of them lives at
+	 * the last look (a crashed holder never publishes). Subscribes first and
+	 * looks at the locks after: a release before the subscription is seen,
+	 * one after it is heard. A message only wakes the wait: the locks are
+	 * looked at again, and while all are held - by their holder, or by one
+	 * that took a lock over - it goes on for what is left of $waitMs. True
+	 * when a lock is gone or cannot be looked at, false when the time ran
+	 * out. The queue connection is closed after every wait: one that may hold
+	 * an unread reply is never used again
+	 *
+	 * @param array<string, string> $lockKeys
 	 */
-	protected function waitForMessage(
-		string|array $channelName,
-		float|int $waitTimeMs,
+	protected function awaitRelease(
+		array $lockKeys,
+		float|int $waitMs,
 	): bool
 	{
-		if(($queueClient = $this->getQueueClient()) === null)
+		if(($client = $this->getClient()) === null)
 		{
-			return false;
+			return true;
 		}
 		
-		// set the read timeout to the requested wait time
-		$this->queueConnection->toggleReadTimeout(
-			Connection::TIMEOUT_READ_CUSTOM,
-			$waitTimeMs / 1000, // milliseconds to seconds
-		);
+		$channels = array_keys($lockKeys);
+		$endMs = hrtime(true) / 1e6 + $waitMs;
+		$released = null;
+		$queueClient = null;
 		
 		try
 		{
-			$channels = (array)$channelName;
-			$this->debug('subscribe: ' . implode(', ', $channels));
-			
-			// block and wait for a message on a channel or a timeout (when no
-			// message is received); the first message ends the wait on all
-			$queueClient->subscribe($channels,
-				function($client, $channelName, $message) use ($channels)
+			while(($leftMs = $endMs - hrtime(true) / 1e6) > 0)
+			{
+				if(($queueClient = $this->getQueueClient()) === null)
 				{
-					$this->debug('unsubscribe: ' . $channelName);
-					
-					$client->unsubscribe($channels);
+					return false;
 				}
-			);
-			
-			return true;
-		}
-		// we got no message, redis responded with "RedisException: read error on connection"
-		catch(RedisException|RedisClusterException $exception)
-		{
-			$queueClient->unsubscribe((array)$channelName);
-			
-			$this->debug('timeout: ' . implode(', ', (array)$channelName)
-				. PHP_EOL . $exception->getMessage(), timeout: true);
+				$queueClient->setOption(RedisClient::OPT_READ_TIMEOUT, $leftMs / 1000);
+				
+				$this->debug('subscribe: ' . implode(', ', $channels));
+				
+				// an error reply (no Pub/Sub rights) is no subscription
+				if(is_array($queueClient->rawCommand('SUBSCRIBE', ...$channels)) === false)
+				{
+					return false;
+				}
+				
+				// looked at once subscribed: nothing published before is missed
+				if(($longestMs = $this->heldFor($client, $lockKeys)) === null)
+				{
+					return true;
+				}
+				if(($leftMs = $this->waitLeftMs($endMs, $longestMs)) <= 0)
+				{
+					break;
+				}
+				$queueClient->setOption(RedisClient::OPT_READ_TIMEOUT, $leftMs / 1000);
+				
+				$queueClient->subscribe($channels,
+					function(RedisClient $queueClient) use ($client, $lockKeys, $endMs, &$released): void
+					{
+						// whoever published, only the locks tell a release
+						if(($longestMs = $this->heldFor($client, $lockKeys)) === null)
+						{
+							$released = true;
+						}
+						else if(($leftMs = $this->waitLeftMs($endMs, $longestMs)) <= 0)
+						{
+							$released = false;
+						}
+						else
+						{
+							$queueClient->setOption(RedisClient::OPT_READ_TIMEOUT, $leftMs / 1000);
+							
+							return;
+						}
+						
+						// ends the subscription loop with an exception
+						$queueClient->close();
+					},
+				);
+				
+				// a message came before the subscription's own confirmation,
+				// which stays unread: a new connection looks again
+				$this->queueConnection->disconnect();
+			}
 			
 			return false;
 		}
+		// the read timed out, or the callback closed the connection
+		catch(RedisException $exception)
+		{
+			if($released === null)
+			{
+				$this->debug('timeout: ' . implode(', ', $channels)
+					. PHP_EOL . $exception->getMessage(), timeout: true);
+			}
+			
+			return $released ?? false;
+		}
 		finally
 		{
-			// restore the default read timeout
-			$this->queueConnection->toggleReadTimeout();
+			// subscribed, or holding a reply nobody read: never used again; a
+			// client already closed is replaced by the next getQueueClient(),
+			// closing it once more would open a connection
+			if($queueClient?->isConnected() === true)
+			{
+				$this->queueConnection->disconnect();
+			}
 		}
+	}
+	
+	/**
+	 * What is left of a wait that ends at $endMs (hrtime milliseconds), and
+	 * no later than shortly after the longest lock held expires: its holder
+	 * may have crashed and never publish
+	 */
+	protected function waitLeftMs(
+		float $endMs,
+		int $longestMs,
+	): float
+	{
+		$nowMs = hrtime(true) / 1e6;
+		
+		return ($longestMs > 0
+			? min($endMs, $nowMs + $longestMs + 25)
+			: $endMs) - $nowMs;
+	}
+	
+	/**
+	 * How long the longest of the locks still lives (0 for one without an
+	 * expiration), null when one of them is gone or they cannot be looked
+	 * at - a failure must not block the host application
+	 *
+	 * @param array<string, string> $lockKeys
+	 */
+	protected function heldFor(
+		RedisClient|RedisClusterClient $client,
+		array $lockKeys,
+	): ?int
+	{
+		try
+		{
+			$remaining = $this->functions->sendOrClose($client, fn(): array => $this->pttlMany($client, $lockKeys));
+		}
+		catch(RedisException|RedisClusterException $exception)
+		{
+			$this->connection->log($exception);
+			
+			return null;
+		}
+		
+		$longestMs = 0;
+		foreach($remaining as $remainingMs)
+		{
+			if($remainingMs === -2 || $remainingMs === false)
+			{
+				return null;
+			}
+			
+			$longestMs = max($longestMs, (int)$remainingMs);
+		}
+		
+		return $longestMs;
 	}
 	
 	/**
@@ -668,8 +788,7 @@ class Redis extends MemoLock
 		
 		$lockKey = $this->prefixer
 			->prefix(static::TYPE_LOCK, $id);
-		$channelName = $this->prefixer
-			->prefix(static::TYPE_CHANNEL, $id);
+		$channelName = $this->channelName($id);
 		$queueLockTtlMs = $queueLockTtlMs ?? $this->queueLockTtlMs;
 		
 		$waitTimeMs = $waitTimeJitterMs = $queueLockTtlMs;
@@ -678,7 +797,7 @@ class Redis extends MemoLock
 			// a redis failure while checking must not block the host application
 			try
 			{
-				$remainingMs = $client->pttl($lockKey);
+				$remainingMs = $this->functions->sendOrClose($client, static fn(): mixed => $client->pttl($lockKey));
 			}
 			catch(RedisException|RedisClusterException $exception)
 			{
@@ -701,21 +820,17 @@ class Redis extends MemoLock
 			
 			$this->debug('wait for release: ' . $id);
 			
-			// a crashed holder never publishes - never wait (much) longer
-			// than the lock itself can live
-			$waitMs = $remainingMs > 0
-				? min($waitTimeJitterMs, $remainingMs + 25)
-				: $waitTimeJitterMs;
-			
-			$success = $this->waitForMessage($channelName, $waitMs);
-			if($success === false)
+			// true: the wait saw the lock gone, or could not look at it
+			if($this->awaitRelease([$channelName => $lockKey], $waitTimeJitterMs) === true)
 			{
-				// shorten the wait time on the next attempt
-				$waitTimeMs/= 2;
-				// add jitter to the wait time (0-50%)
-				$waitTimeJitterMs = $waitTimeMs
-					+ random_int(0, (int)($waitTimeMs * 0.5));
+				return true;
 			}
+			
+			// shorten the wait time on the next attempt
+			$waitTimeMs/= 2;
+			// add jitter to the wait time (0-50%)
+			$waitTimeJitterMs = $waitTimeMs
+				+ random_int(0, (int)($waitTimeMs * 0.5));
 		}
 		
 		$this->debug('wait for release timed out: ' . $id, timeout: true);
@@ -745,8 +860,7 @@ class Redis extends MemoLock
 		
 		$lockKey = $this->prefixer
 			->prefix(static::TYPE_LOCK, $id);
-		$channelName = $this->prefixer
-			->prefix(static::TYPE_CHANNEL, $id);
+		$channelName = $this->channelName($id);
 		
 		// atomically release the lock and notify any waiters using the Lua script;
 		// the channel is passed as an ARG (not a KEY) so the call stays single-slot
@@ -822,7 +936,7 @@ class Redis extends MemoLock
 		return [
 			$this->functions->functionsPrefix('memolock_release_lock_and_publish'),
 			[$this->prefixer->prefix(static::TYPE_LOCK, $id)],
-			[$this->queueLocks[$id], $this->prefixer->prefix(static::TYPE_CHANNEL, $id)],
+			[$this->queueLocks[$id], $this->channelName($id)],
 		];
 	}
 	
@@ -857,15 +971,16 @@ class Redis extends MemoLock
 		
 		try
 		{
-			$lockAcquired = $client->set(
-				$this->prefixer
-					->prefix(static::TYPE_LOCK, $id),
+			$lockKey = $this->prefixer
+				->prefix(static::TYPE_LOCK, $id);
+			$lockAcquired = $this->functions->sendOrClose($client, fn(): mixed => $client->set(
+				$lockKey,
 				$lockValue,
 				[
 					'NX',
 					'PX' => $queueLockTtlMs ?? $this->queueLockTtlMs,
 				],
-			);
+			));
 		}
 		catch(RedisException|RedisClusterException $exception)
 		{
@@ -900,14 +1015,15 @@ class Redis extends MemoLock
 		
 		try
 		{
-			$client->set(
-				$this->prefixer
-					->prefix(static::TYPE_FAILED, $id),
+			$failedKey = $this->prefixer
+				->prefix(static::TYPE_FAILED, $id);
+			$this->functions->sendOrClose($client, static fn(): mixed => $client->set(
+				$failedKey,
 				sprintf('%.6F', microtime(true)),
 				[
 					'PX' => max(1, $ttlMs),
 				],
-			);
+			));
 		}
 		catch(RedisException|RedisClusterException $exception)
 		{
@@ -930,10 +1046,9 @@ class Redis extends MemoLock
 		
 		try
 		{
-			$failedAt = $client->get(
-				$this->prefixer
-					->prefix(static::TYPE_FAILED, $id),
-			);
+			$failedKey = $this->prefixer
+				->prefix(static::TYPE_FAILED, $id);
+			$failedAt = $this->functions->sendOrClose($client, static fn(): mixed => $client->get($failedKey));
 		}
 		catch(RedisException|RedisClusterException $exception)
 		{
@@ -986,7 +1101,7 @@ class Redis extends MemoLock
 					],
 				);
 			}
-			$pipeline->exec();
+			$this->functions->sendOrClose($client, static fn(): mixed => $pipeline->exec());
 		}
 		catch(RedisException $exception)
 		{
@@ -1009,10 +1124,9 @@ class Redis extends MemoLock
 		
 		try
 		{
-			$client->del(
-				$this->prefixer
-					->prefix(static::TYPE_FAILED, $id),
-			);
+			$failedKey = $this->prefixer
+				->prefix(static::TYPE_FAILED, $id);
+			$this->functions->sendOrClose($client, static fn(): mixed => $client->del($failedKey));
 		}
 		catch(RedisException|RedisClusterException $exception)
 		{
@@ -1052,7 +1166,7 @@ class Redis extends MemoLock
 		
 		try
 		{
-			$client->del($keys);
+			$this->functions->sendOrClose($client, static fn(): mixed => $client->del($keys));
 		}
 		catch(RedisException $exception)
 		{
@@ -1091,7 +1205,7 @@ class Redis extends MemoLock
 		
 		try
 		{
-			$replies = $client->mGet($keys);
+			$replies = $this->functions->sendOrClose($client, static fn(): mixed => $client->mGet($keys));
 		}
 		catch(RedisException $exception)
 		{

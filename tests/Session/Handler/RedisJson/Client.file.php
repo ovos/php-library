@@ -1,4 +1,5 @@
 <?php
+declare(strict_types=1);
 
 namespace Tests\Session\Handler\RedisJson;
 
@@ -7,13 +8,18 @@ use Ovos\ArrayObject;
 use Ovos\Connection\Redis as Connection;
 use Ovos\Container\Inject;
 use Ovos\Session\Handler\RedisJson;
+use Redis as RedisClient;
+use RedisException;
 
 use function Ovos\container;
 
 use function define;
 use function dirname;
+use function hash;
 use function is_dir;
 use function usleep;
+
+use const DIRECTORY_SEPARATOR;
 
 /**
  * Tool for testing the json session handler across processes
@@ -33,6 +39,17 @@ use function usleep;
  * - "blind-remove", "blind-increment", "blind-append": the same with
  *   remove(), increment() or append() on "v"
  * - "increment": increment the "counter" value 20 times
+ * - "first": lock the "a" value, raise a "flag-first" key, keep the lock
+ *   for 600ms, then write "new"
+ * - "second": the same on the "b" value with a "flag-second" key, keeping
+ *   the lock for 2500ms
+ * - "noisy": lock the "v" value, raise the flag key, wait until a request
+ *   listens on the lock's release channel, publish five stray messages on
+ *   it 50ms apart, keep the lock one more second, raise the "releasing"
+ *   key, then write "new"
+ * - "listen": listen to every channel and push the name of each channel
+ *   a message comes on into a "heard" list, until a message on the
+ *   "stop" channel (or ten quiet seconds)
  *
  * @author Marcin Gil <mg@ovos.at>
  */
@@ -105,8 +122,45 @@ class Client
 			'blind-increment' => $this->blind($session, $connection, 'increment'),
 			'blind-append' => $this->blind($session, $connection, 'append'),
 			'increment' => $this->increment($session),
+			'first' => $this->hold($session, $connection, ['a'], 'first', 600),
+			'second' => $this->hold($session, $connection, ['b'], 'second', 2500),
+			'noisy' => $this->noisy($session, $connection),
+			'listen' => $this->listen($connectionConfig, $connection, $sessionId),
 			default => null,
 		};
+	}
+	
+	protected function listen(
+		ArrayObject $connectionConfig,
+		Connection $connection,
+		string $sessionId,
+	): void
+	{
+		// a listening client sends no commands: the names go through another one
+		$recorder = new Connection($connectionConfig);
+		$heardKey = self::PREFIX . ':heard:' . $sessionId;
+		$stopChannel = self::PREFIX . ':stop:' . $sessionId;
+		
+		$listener = $connection->getClient();
+		$listener->setOption(RedisClient::OPT_READ_TIMEOUT, 10);
+		
+		try
+		{
+			$listener->psubscribe(['*'],
+				static function(RedisClient $client, string $pattern, string $channel) use ($recorder, $heardKey, $stopChannel): void
+				{
+					$recorder->getClient()->rPush($heardKey, $channel);
+					
+					if($channel === $stopChannel)
+					{
+						$client->punsubscribe(['*']);
+					}
+				});
+		}
+		catch(RedisException)
+		{
+			// ten quiet seconds: the test is gone
+		}
 	}
 	
 	protected function write(
@@ -167,6 +221,70 @@ class Client
 		{
 			$session->increment(['counter']);
 		}
+	}
+	
+	protected function hold(
+		RedisJson $session,
+		Connection $connection,
+		array $path,
+		string $name,
+		int $holdMs,
+	): void
+	{
+		$session->getLocked($path);
+		
+		$connection->getClient()->set(
+			self::PREFIX . ':flag-' . $name . ':' . $session->getSessionId(),
+			'1',
+			['EX' => 30],
+		);
+		
+		usleep($holdMs * 1000);
+		
+		$session->set($path, 'new');
+	}
+	
+	protected function noisy(
+		RedisJson $session,
+		Connection $connection,
+	): void
+	{
+		$session->getLocked(['v']);
+		
+		$client = $connection->getClient();
+		$client->set(
+			self::PREFIX . ':flag:' . $session->getSessionId(),
+			'1',
+			['EX' => 30],
+		);
+		
+		// the documented channel: a hash of the lock's prefixed id
+		$channel = 'memolock:' . hash('sha256',
+			self::PREFIX . ':' . $session->getSessionId() . ':v:channel');
+		for($attempt = 0; $attempt < 300; $attempt++)
+		{
+			// [channel, subscriber count]
+			$subscribers = $client->rawCommand('PUBSUB', 'NUMSUB', $channel);
+			if((int)($subscribers[1] ?? 0) > 0)
+			{
+				break;
+			}
+			usleep(10000);
+		}
+		
+		for($stray = 0; $stray < 5; $stray++)
+		{
+			$client->publish($channel, 'stray');
+			usleep(50000);
+		}
+		usleep(1000000);
+		
+		$client->set(
+			self::PREFIX . ':releasing:' . $session->getSessionId(),
+			'1',
+			['EX' => 30],
+		);
+		$session->set(['v'], 'new');
 	}
 }
 

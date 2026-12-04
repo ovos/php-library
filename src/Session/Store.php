@@ -3,10 +3,13 @@ declare(strict_types=1);
 
 namespace Ovos\Session;
 
+use Ovos\Exception;
 use Closure;
 use Throwable;
 
+use function array_key_exists;
 use function implode;
+use function sprintf;
 use function time;
 
 /**
@@ -37,15 +40,33 @@ abstract class Store
 	
 	/**
 	 * Reads several paths, values keyed by the dot-joined path
+	 *
+	 * @throws Exception when two different paths would share a key (a
+	 *         segment with a dot in it), before anything is read
 	 */
 	public function getMany(
 		array $paths,
 	): array
 	{
-		$values = [];
+		$keyed = [];
 		foreach($paths as $path)
 		{
-			$values[implode('.', $path)] = $this->get($path);
+			$key = implode('.', $path);
+			
+			// one key must not stand for two values
+			if(array_key_exists($key, $keyed) === true
+				&& $keyed[$key] !== $path)
+			{
+				throw new Exception(sprintf(
+					'Two session paths would share the key "%s" of the answer.', $key));
+			}
+			$keyed[$key] = $path;
+		}
+		
+		$values = [];
+		foreach($keyed as $key => $path)
+		{
+			$values[$key] = $this->get($path);
 		}
 		
 		return $values;

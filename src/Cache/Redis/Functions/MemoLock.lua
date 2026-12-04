@@ -22,6 +22,8 @@ end
 redis.register_function('[prefix]memolock_renew_lock', memolock_renew_lock)
 
 -- Release a lock and publish a notification
+-- allow-oom: a release only frees memory, and a lock left to its TTL at the
+-- memory limit stalls every waiter until then
 local function memolock_release_lock_and_publish(keys, args)
 	-- cluster-safe: lock_key is the only KEY, so FCALL routes to a single slot;
 	-- the channel is passed as an ARG (a pub/sub channel is not a keyspace key) and
@@ -40,4 +42,9 @@ local function memolock_release_lock_and_publish(keys, args)
 	
 	return 0
 end
-redis.register_function('[prefix]memolock_release_lock_and_publish', memolock_release_lock_and_publish)
+redis.register_function
+{
+	function_name = '[prefix]memolock_release_lock_and_publish',
+	callback = memolock_release_lock_and_publish,
+	flags = {'allow-oom'}
+}

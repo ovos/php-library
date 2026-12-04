@@ -54,7 +54,8 @@ class Node implements ArrayAccess, Countable, IteratorAggregate, JsonSerializabl
 	
 	/**
 	 * A child node, one path segment deeper - no I/O; an INTEGER
-	 * addresses a json array element, a string an object key
+	 * addresses a json array element (on an object, the key of its
+	 * digits), a string an object key
 	 */
 	public function child(
 		int|string $name,
@@ -191,7 +192,8 @@ class Node implements ArrayAccess, Countable, IteratorAggregate, JsonSerializabl
 	
 	/**
 	 * ArrayAccess read, with the same peek semantics as the magic read;
-	 * an integer offset addresses a json array element
+	 * an integer offset addresses a json array element (on an object, the
+	 * key of its digits)
 	 */
 	public function offsetGet(
 		mixed $offset,
@@ -201,11 +203,22 @@ class Node implements ArrayAccess, Countable, IteratorAggregate, JsonSerializabl
 			->peek([...$this->path, $this->segment($offset)]);
 	}
 	
+	/**
+	 * ArrayAccess write; $node[] = $value (a null offset) is an append, as
+	 * append() does it
+	 */
 	public function offsetSet(
 		mixed $offset,
 		mixed $value,
 	): void
 	{
+		if($offset === null)
+		{
+			$this->append($value);
+			
+			return;
+		}
+		
 		$this->child($this->segment($offset))
 			->set($value);
 	}
@@ -227,8 +240,8 @@ class Node implements ArrayAccess, Countable, IteratorAggregate, JsonSerializabl
 	}
 	
 	/**
-	 * Integer offsets stay integers (array elements), everything else
-	 * becomes an object key
+	 * Integer offsets stay integers (array elements, or the key of their
+	 * digits on an object), everything else becomes an object key
 	 */
 	protected function segment(
 		mixed $offset,

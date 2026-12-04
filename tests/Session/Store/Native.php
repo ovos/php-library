@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Tests\Session\Store;
 
 use Ovos\ArrayObject;
+use Ovos\Exception;
 use Ovos\Session\Store\Native as NativeStore;
 use Ovos\Test;
 use RuntimeException;
@@ -242,6 +243,33 @@ class Native extends Test
 			'c' => 'two',
 			'missing' => null,
 		];
+	}
+	
+	/**
+	 * RULE: getMany() refuses two different paths that would share a key
+	 * of its answer, before anything is read; the same path twice is one
+	 * key.
+	 * Falsify: drop the shared-key check from Store::getMany().
+	 */
+	public function getManyRefusesTwoPathsWithOneKey(): bool
+	{
+		$store = $this->store();
+		$store->set(['a.b'], 'dotted');
+		$store->set(['a', 'b'], 'nested');
+		
+		$refused = false;
+		try
+		{
+			$store->getMany([['a.b'], ['a', 'b']]);
+		}
+		catch(Exception)
+		{
+			$refused = true;
+		}
+		
+		return $refused === true
+			&& $store->getMany([['a', 'b'], ['a', 'b']]) === ['a.b' => 'nested']
+			&& $store->getMany([['a.b']]) === ['a.b' => 'dotted'];
 	}
 	
 	/**

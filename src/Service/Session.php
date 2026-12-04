@@ -6,6 +6,7 @@ namespace Ovos\Service;
 use Ovos\Exception\MissingException\MissingConfigException;
 use Ovos\Service;
 use Ovos\ArrayObject;
+use Ovos\Cache\Prefixer;
 use Ovos\Container\Inject;
 use Ovos\Exception;
 use Ovos\Connection\Redis as Connection;
@@ -15,7 +16,14 @@ use Ovos\Session\Store;
 use Ovos\Session\Store\Json;
 use Ovos\Session\Store\Native;
 use Closure;
+use Redis as RedisClient;
+use RedisClusterException;
+use RedisException;
 
+use function addcslashes;
+use function array_filter;
+use function array_key_exists;
+use function array_values;
 use function bin2hex;
 use function explode;
 use function headers_sent;
@@ -24,7 +32,11 @@ use function ini_get;
 use function ini_set;
 use function is_array;
 use function is_string;
+use function max;
+use function parse_str;
+use function parse_url;
 use function preg_match;
+use function preg_split;
 use function random_bytes;
 use function register_shutdown_function;
 use function session_cache_limiter;
@@ -35,7 +47,15 @@ use function session_regenerate_id;
 use function session_set_cookie_params;
 use function session_start;
 use function sprintf;
+use function str_contains;
+use function str_starts_with;
+use function strlen;
+use function strpos;
+use function strtolower;
+use function substr;
 use function time;
+
+use const PREG_SPLIT_NO_EMPTY;
 
 /**
  * Session
@@ -71,6 +91,59 @@ class Session extends Service
 	 * The session id format minted (and accepted) by the json handler
 	 */
 	public const string SESSION_ID_PATTERN = RedisJson::SESSION_ID_PATTERN;
+	
+	/**
+	 * The json handler's key prefix when the config sets none
+	 */
+	protected const string JSON_PREFIX_DEFAULT = 'session';
+	
+	/**
+	 * The save handler name of phpredis, the one save handler flush() clears
+	 */
+	protected const string SAVE_HANDLER_REDIS = 'redis';
+	
+	/**
+	 * The key prefix phpredis puts in front of a session id when the save
+	 * path names none
+	 */
+	protected const string SAVE_PATH_PREFIX_DEFAULT = 'PHPREDIS_SESSION:';
+	
+	/**
+	 * The schemes of a save path entry that phpredis connects to over the
+	 * network; a socket is "unix:" or a path
+	 */
+	protected const array SAVE_PATH_SCHEMES = [
+		'tcp',
+		'tls',
+		'ssl',
+	];
+	
+	/**
+	 * The scheme phpredis gives a host the save path names without one
+	 */
+	protected const string SAVE_PATH_SCHEME_DEFAULT = 'tcp';
+	
+	/**
+	 * The scheme phpredis puts in place of "unix" before it parses an entry
+	 */
+	protected const string SAVE_PATH_SCHEME_SOCKET = 'file';
+	
+	/**
+	 * The port phpredis connects to when the save path names none
+	 */
+	protected const int SAVE_PATH_PORT_DEFAULT = 6379;
+	
+	/**
+	 * How long flush() waits for a server the save path gives no timeout
+	 * for
+	 * Unit: seconds
+	 */
+	protected const float FLUSH_CONNECT_TIMEOUT = 2.0;
+	
+	/**
+	 * How many keys one SCAN step of flush() walks
+	 */
+	protected const int FLUSH_SCAN_COUNT = 500;
 	
 	protected ArrayObject $config;
 	protected ArrayObject $cookiesConfig;
@@ -241,8 +314,14 @@ class Session extends Service
 	 * Under json it answers false and sends no cookie when another request
 	 * has already ended the id (logout, or a regeneration of its own):
 	 * such a request keeps its id and isRetired() turns true; only
-	 * destroy() gives it a new one
+	 * destroy() gives it a new one. When the session store cannot be
+	 * reached or the move fails, it throws: the request keeps its id and no
+	 * cookie is sent. The move is the last thing that can fail: once it
+	 * has run, the new id is the request's and its cookie is sent. A call
+	 * whose reply was lost may have run all the same: the old id is ended
+	 * then, and the browser keeps it
 	 *
+	 * @throws Exception (json) when the id could not be changed
 	 * @see https://www.php.net/session_regenerate_id
 	 */
 	public function regenerateId(
@@ -363,11 +442,15 @@ class Session extends Service
 	 * Destroys the session entirely - the standard logout lifecycle:
 	 * deletes the stored data and continues on a FRESH id, because the
 	 * destroyed one must never be reusable. Under json the document and
-	 * its activity entry are dropped and the held locks released; when
+	 * its activity entry are dropped, the id is retired unless it held
+	 * nothing (see README.SESSION.md) and the held locks are released; when
 	 * another request has already moved the session to a new id, that id
 	 * ends too. Under php the native machinery rotates the id itself. The
 	 * CLI's local array simply empties. It is also the one way for a
 	 * request whose id another request has ended to get a usable id again.
+	 *
+	 * @throws Exception (json) when the id could not be ended, also when
+	 *         the session store cannot be reached: the request keeps its id
 	 */
 	public function destroy(): void
 	{
@@ -425,27 +508,396 @@ class Session extends Service
 		}
 	}
 	
+	/**
+	 * Deletes every session and nothing else in the database, by the key
+	 * prefix: under json every key under "<prefix>:" on the session
+	 * connection (documents, value locks, retired marks, the activity
+	 * sorted set; a search index stays and holds no documents then); under
+	 * php with the phpredis save handler, for each save path entry, on the
+	 * server and in the database it names, every key that is its prefix
+	 * followed by a session id, and the "_LOCK" key of each (see
+	 * isSavePathKey()). True when the sessions were cleared.
+	 * False when a server could not be reached or a call failed; when a save
+	 * path entry is not one phpredis connects with or names an empty prefix
+	 * (its keys are bare session ids, which nothing tells apart from other
+	 * keys), and then nothing is deleted; and under php with any other save
+	 * handler, which keeps nothing in Redis
+	 *
+	 * @throws MissingConfigException (json) without the "connection" block
+	 */
 	public function flush(): bool
 	{
-		if($this->config->session->connection === null)
+		if($this->handler === self::HANDLER_JSON)
+		{
+			return $this->flushJson();
+		}
+		
+		return $this->flushSavePath();
+	}
+	
+	/**
+	 * Deletes the json handler's keys on the session connection
+	 *
+	 * @throws MissingConfigException without the "connection" block
+	 */
+	protected function flushJson(): bool
+	{
+		if($this->sessionConfig->connection === null)
 		{
 			throw new MissingConfigException(
 				'"connection" config section is missing.');
 		}
 		
-		$connection = new Connection($this->config->session->connection);
-		$connectionStatus = $connection->connect();
-		if($connectionStatus === false)
+		$connection = new Connection($this->sessionConfig->connection);
+		if($connection->connect() === false
+			|| ($client = $connection->getClient()) === null)
 		{
 			return false;
 		}
 		
-		if($client = $connection->getClient())
+		try
 		{
-			return $client->flushDB();
+			// the separator belongs to the pattern: "<prefix>2:..." is not a key
+			// of this prefix
+			return $this->deleteKeys($client,
+				$this->keyPattern($this->jsonPrefix() . Prefixer::SEPARATOR_PREFIX));
+		}
+		catch(RedisException $exception)
+		{
+			$connection->log($exception);
+			
+			return false;
+		}
+		finally
+		{
+			$connection->disconnect();
+		}
+	}
+	
+	/**
+	 * Deletes the phpredis save handler's keys of every save path entry;
+	 * the connection block plays no part, the save path is where phpredis
+	 * reads the server, the database and the prefix
+	 */
+	protected function flushSavePath(): bool
+	{
+		$ini = $this->sessionConfig->ini;
+		
+		// PHP finds a save handler by its name in any case
+		if($ini === null
+			|| strtolower((string)$ini->save_handler) !== self::SAVE_HANDLER_REDIS)
+		{
+			return false;
 		}
 		
-		return false;
+		// an entry that cannot be read stops the flush before anything is deleted
+		$entries = $this->savePathEntries((string)$ini->save_path);
+		if($entries === null
+			|| $entries === [])
+		{
+			return false;
+		}
+		
+		$cleared = true;
+		foreach($entries as $entry)
+		{
+			if($this->flushSavePathEntry($entry) === false)
+			{
+				$cleared = false;
+			}
+		}
+		
+		return $cleared;
+	}
+	
+	/**
+	 * Deletes the keys of one save path entry on its own connection
+	 *
+	 * @param array{host: string, port: int, timeout: float, read_timeout: float, stream: ?array, auth: string|array|null, database: int, prefix: string} $entry
+	 */
+	protected function flushSavePathEntry(
+		array $entry,
+	): bool
+	{
+		$client = new RedisClient();
+		
+		try
+		{
+			// the stream options are the TLS settings phpredis reads from "stream"
+			if($client->connect(
+				host: $entry['host'],
+				port: $entry['port'],
+				timeout: $entry['timeout'],
+				read_timeout: $entry['read_timeout'],
+				context: $entry['stream'] !== null
+					? ['stream' => $entry['stream']]
+					: null,
+			) === false)
+			{
+				return false;
+			}
+			
+			// the value goes as phpredis reads it: a password, or a user and a
+			// password
+			if($entry['auth'] !== null
+				&& $client->auth($entry['auth']) === false)
+			{
+				return false;
+			}
+			
+			if($client->select($entry['database']) === false)
+			{
+				return false;
+			}
+			
+			$prefix = $entry['prefix'];
+			
+			return $this->deleteKeys($client,
+				$this->keyPattern($prefix),
+				fn(string $key): bool => $this->isSavePathKey($key, $prefix));
+		}
+		catch(RedisException)
+		{
+			return false;
+		}
+		finally
+		{
+			$client->close();
+		}
+	}
+	
+	/**
+	 * The servers, databases and key prefixes of a session.save_path, read
+	 * the way phpredis reads them: the entries are separated by commas or
+	 * whitespace; the options of an entry follow its first "?" (a "#" before
+	 * it leaves the entry without options) and are decoded like a query
+	 * string, the prefix exactly as written, its trailing colon included,
+	 * because phpredis puts the session id right behind it. Null when an
+	 * entry is not one phpredis connects with or names a prefix that is
+	 * empty or not a string
+	 *
+	 * @return list<array{host: string, port: int, timeout: float, read_timeout: float, stream: ?array, auth: string|array|null, database: int, prefix: string}>|null
+	 */
+	protected function savePathEntries(
+		string $savePath,
+	): ?array
+	{
+		$entries = [];
+		foreach(preg_split('/[\s,]+/', $savePath, -1, PREG_SPLIT_NO_EMPTY) as $item)
+		{
+			$entry = $this->savePathEntry($item);
+			if($entry === null)
+			{
+				return null;
+			}
+			
+			$entries[] = $entry;
+		}
+		
+		return $entries;
+	}
+	
+	/**
+	 * One entry of a save path (see savePathEntries())
+	 *
+	 * @return array{host: string, port: int, timeout: float, read_timeout: float, stream: ?array, auth: string|array|null, database: int, prefix: string}|null
+	 */
+	protected function savePathEntry(
+		string $item,
+	): ?array
+	{
+		$base = $item;
+		$query = '';
+		$question = strpos($item, '?');
+		$fragment = strpos($item, '#');
+		if($question !== false
+			&& ($fragment === false || $question < $fragment))
+		{
+			$base = substr($item, 0, $question);
+			$query = substr($item, $question + 1);
+		}
+		elseif($fragment !== false)
+		{
+			$base = substr($item, 0, $fragment);
+		}
+		
+		$address = $this->savePathAddress($base, $item);
+		if($address === null)
+		{
+			return null;
+		}
+		
+		parse_str($query, $options);
+		
+		// a prefix that is there but empty leaves the session ids bare
+		$prefix = array_key_exists('prefix', $options) === true
+			? $options['prefix']
+			: self::SAVE_PATH_PREFIX_DEFAULT;
+		if(is_string($prefix) === false
+			|| $prefix === '')
+		{
+			return null;
+		}
+		
+		// phpredis reads the number like (int) and selects nothing below 0
+		$database = $options['database'] ?? '0';
+		if(is_string($database) === false)
+		{
+			return null;
+		}
+		
+		$timeout = (float)($options['timeout'] ?? 0);
+		
+		return $address + [
+			'timeout' => $timeout > 0
+				? $timeout
+				: self::FLUSH_CONNECT_TIMEOUT,
+			'read_timeout' => max(0.0, (float)($options['read_timeout'] ?? 0)),
+			'stream' => is_array($options['stream'] ?? null) === true
+				? $options['stream']
+				: null,
+			'auth' => $options['auth'] ?? null,
+			'database' => max(0, (int)$database),
+			'prefix' => $prefix,
+		];
+	}
+	
+	/**
+	 * The server of a save path entry, read from the part before its options
+	 * ($base) with PHP's URL parser, as phpredis reads it: a tcp://, tls://
+	 * or ssl:// host with an optional port; a host without a scheme
+	 * ("host:port", "//host"), which phpredis reaches over TCP; or a socket,
+	 * a path from the root without a host - phpredis reads "unix:" as
+	 * "file:", so unix:///path, unix:/path and a bare /path name the socket
+	 * /path. Null for any other form
+	 *
+	 * @return array{host: string, port: int}|null
+	 */
+	protected function savePathAddress(
+		string $base,
+		string $item,
+	): ?array
+	{
+		if(str_starts_with($base, 'unix:') === true)
+		{
+			$base = self::SAVE_PATH_SCHEME_SOCKET . ':' . substr($base, 5);
+		}
+		
+		$url = parse_url($base);
+		if(is_array($url) === false)
+		{
+			return null;
+		}
+		
+		// a socket takes no port; "unix://name/..." names a host, not a socket
+		$scheme = $url['scheme'] ?? null;
+		if(isset($url['host']) === false)
+		{
+			$path = $url['path'] ?? '';
+			if(str_starts_with($path, '/') === false
+				|| ($scheme !== null && $scheme !== self::SAVE_PATH_SCHEME_SOCKET))
+			{
+				return null;
+			}
+			
+			return [
+				'host' => $path,
+				'port' => 0,
+			];
+		}
+		
+		// without a scheme the whole entry decides, as phpredis parses it in
+		// one piece: PHP keeps "host:port" a host only when the port is
+		// followed by the end or a "/", and reads "host:port?..." as a scheme
+		// and a path
+		if($scheme === null)
+		{
+			$whole = parse_url($item);
+			if(is_array($whole) === false
+				|| isset($whole['host']) === false
+				|| isset($whole['scheme']) === true)
+			{
+				return null;
+			}
+			
+			$scheme = self::SAVE_PATH_SCHEME_DEFAULT;
+		}
+		elseif(in_array($scheme, self::SAVE_PATH_SCHEMES, true) === false)
+		{
+			return null;
+		}
+		
+		return [
+			'host' => $scheme . '://' . $url['host'],
+			'port' => $url['port'] ?? self::SAVE_PATH_PORT_DEFAULT,
+		];
+	}
+	
+	/**
+	 * The SCAN pattern of every key that starts with the prefix: the glob
+	 * characters of the prefix match only themselves
+	 */
+	protected function keyPattern(
+		string $prefix,
+	): string
+	{
+		return addcslashes($prefix, '\\*?[]') . '*';
+	}
+	
+	/**
+	 * Whether a key under a save path prefix is one phpredis writes: a
+	 * session id right behind the prefix ("<prefix><id>") or its lock
+	 * ("<prefix><id>_LOCK"). An id holds no colon: a key with one more after
+	 * the prefix belongs to another project, whose prefix starts with this
+	 * one ("APP:SHOP:<id>" under "APP:")
+	 */
+	protected function isSavePathKey(
+		string $key,
+		string $prefix,
+	): bool
+	{
+		$rest = substr($key, strlen($prefix));
+		
+		return $rest !== ''
+			&& str_contains($rest, ':') === false;
+	}
+	
+	/**
+	 * Deletes every key matching the pattern and, with $accept, only the
+	 * ones it accepts, a batch at a time: SCAN walks the whole keyspace until
+	 * its cursor is back at 0 (a batch may be empty before that), each batch
+	 * goes in one UNLINK; deleting the keys behind the cursor does not
+	 * disturb the walk
+	 */
+	protected function deleteKeys(
+		RedisClient $client,
+		string $pattern,
+		?Closure $accept = null,
+	): bool
+	{
+		$iterator = null;
+		do
+		{
+			$keys = $client->scan($iterator, $pattern, self::FLUSH_SCAN_COUNT);
+			if($keys === false)
+			{
+				return false;
+			}
+			
+			if($accept !== null)
+			{
+				$keys = array_values(array_filter($keys, $accept));
+			}
+			
+			if($keys !== []
+				&& $client->unlink($keys) === false)
+			{
+				return false;
+			}
+		}
+		while($iterator > 0);
+		
+		return true;
 	}
 	
 	/**
@@ -465,6 +917,8 @@ class Session extends Service
 	/**
 	 * Reads several paths in one round trip (json handler: a single
 	 * multi-path JSON.GET); the values are keyed by the dot-joined path
+	 *
+	 * @throws Exception when two different paths would share a key
 	 */
 	public function getMany(
 		array $paths,
@@ -511,6 +965,10 @@ class Session extends Service
 	/**
 	 * Writes the value at a nested path, creating missing parents, and
 	 * releases a lock held on it (json handler)
+	 *
+	 * @throws Exception (json handler) for a write that was not done: a list
+	 *         in the way, a value nested too deep, a failed write (see
+	 *         README.SESSION.md)
 	 */
 	public function set(
 		string|array $path,
@@ -541,6 +999,9 @@ class Session extends Service
 	 * Atomically increments a numeric value at a nested path (json
 	 * handler; plain read-modify-write under php, which is already
 	 * serialized by the session-wide lock)
+	 *
+	 * @throws Exception (json handler) for an infinite or undefined $by, a
+	 *         result past the range of numbers and what set() throws
 	 */
 	public function increment(
 		string|array $path,
@@ -556,6 +1017,8 @@ class Session extends Service
 	 * when necessary (json handler: lock-free, one round trip); with a
 	 * limit the list keeps only its last "limit" entries; returns the
 	 * resulting list length
+	 *
+	 * @throws Exception (json handler) for what set() throws
 	 */
 	public function append(
 		string|array $path,
@@ -728,13 +1191,22 @@ class Session extends Service
 			$this->jsonHandler?->close();
 		});
 		
-		// the navigation path timeline, opt-in via config
+		// the navigation path timeline, opt-in via config; a record that cannot
+		// be written, at the memory limit for one, stops nothing: the request
+		// goes on as with the journey off, and a logout still gets through
 		if($this->sessionConfig->getPath(['journey', 'requests']) === true)
 		{
-			$this->jsonHandler->addRequest(
-				(string)$this->request->getServer('REQUEST_METHOD'),
-				(string)$this->request->getServer('REQUEST_URI'),
-			);
+			try
+			{
+				$this->jsonHandler->addRequest(
+					(string)$this->request->getServer('REQUEST_METHOD'),
+					(string)$this->request->getServer('REQUEST_URI'),
+				);
+			}
+			catch(Exception|RedisException|RedisClusterException)
+			{
+				// the record is left out for this request
+			}
 		}
 	}
 	
@@ -763,10 +1235,19 @@ class Session extends Service
 		return new RedisJson(
 			$connection,
 			$queueConnection,
-			(string)($this->sessionConfig->prefix ?? 'session'),
+			$this->jsonPrefix(),
 			$this->sessionConfig,
 			$this,
 		);
+	}
+	
+	/**
+	 * The prefix of every key the json handler writes, followed there by a
+	 * colon; flush() deletes by it
+	 */
+	protected function jsonPrefix(): string
+	{
+		return (string)($this->sessionConfig->prefix ?? self::JSON_PREFIX_DEFAULT);
 	}
 	
 	/**
