@@ -297,8 +297,11 @@ and sends the new id in the cookie. When the session Redis cannot be
 reached, or the call fails, `regenerateId()` throws instead of answering:
 the request keeps its old id and no cookie is sent. Without a reply -
 a read timeout, a connection lost while the call ran - the move may have
-run all the same; the old id is then ended, and the browser keeps it
-until a request on it calls `startFresh()` or `destroy()`.
+run all the same, so it is asked again, at most twice: the old id's mark
+names the new id, and the move answers a second run as it answered the
+first. Only when no try gets a reply does
+`regenerateId()` throw; the old id may be ended then, and the browser
+keeps it until a request on it calls `startFresh()` or `destroy()`.
 
 What the mark cannot do:
 
@@ -353,14 +356,22 @@ lock already serializes requests.
 **Writes honor locks too, atomically.** A blind `set()`/`increment()`/
 `append()`/`remove()` from another request does not sail past a held
 lock: the Lua side checks the lock keys in the same atomic step as the
-write and refuses while one is held; the writer then waits for ONE
-release and retries - regardless of locks on the retry (availability
-over strictness, the lock TTL bounds the wait). Your own locks never
-block you. A lock is your own only while its key holds the token your
-request took it with: a lock that expired and was taken by another
-request, or one `getLocked()` went ahead without after its wait ran out,
-is not - reads and writes wait for its holder like any other request's,
-and `releaseLock()` leaves it alone and answers `false`.
+write and refuses while one is held. The writer then waits while the
+value is locked - by the holder it met, or by a request that took the
+lock meanwhile - with the budget of a read: at most `wait_attempts`
+waits, one that ended with a release included, the window halved after
+one that ran out. Once that is spent, a write goes ahead past the other
+requests' locks and a read reads what is there (availability over
+strictness, the lock TTL bounds each wait). Your own locks never block
+you. A lock is your own only while its key holds the token your request
+took it with. A write under a lock of yours that ran out - on the path
+or above it, also while the write waited for another request's lock -
+throws an `Ovos\Exception` and writes nothing, whoever holds the lock
+now: another request may have changed the value since.
+A read under it waits for the new holder like any other request's, and
+`releaseLock()` leaves it alone and answers `false`. A lock `getLocked()`
+could not take, after its wait ran out, was never yours: the value is
+read all the same, and a write to it waits as any other.
 
 ![Per-value locks — a waiting reader woken by Pub/Sub, and the atomic write guard](docs/session/locking.png)
 
@@ -369,9 +380,15 @@ for the locks of the path itself, of each of its parents and of the root
 (`[]`, the whole session) - a lock on `basket` covers `basket.products`.
 It never waits for what lies below the path: reading, replacing or
 removing `basket` while only `basket.items.p42` is locked goes ahead
-without waiting (descendant locks cannot be enumerated). So lock at the
-level you replace: code that replaces a whole value and code that
-changes a part of it should both lock the whole value (see *A basket*).
+without waiting (descendant locks cannot be enumerated). Taking a lock
+is no different: a lock on a parent does not wait for the locks on its
+children, so a locked update of a child and one of its parent can run
+side by side. Mix them only when the parent's change keeps the children:
+a parent update that replaces or removes them lets the child's write,
+which waits for the parent's lock and then writes, bring its old part
+back. Otherwise lock at the level you replace: code that replaces a
+whole value and code that changes a part of it should both lock the
+whole value (see *A basket*).
 
 ### List appends: append()
 
@@ -626,7 +643,8 @@ $state = $session->get('export.state');
 
 A lock lives `lock_ttl_ms` at most. Work that takes longer than that
 should store its progress with plain `set()` calls instead of holding a
-lock for the whole time.
+lock for the whole time: once the lock has run out, the `set()` that
+would release it throws an `Ovos\Exception` and writes nothing.
 
 ### Objects
 
@@ -715,6 +733,7 @@ $signedIn = $session->index()?->count('@authenticated:{true}');
 |---|---|
 | a write below a list with entries, a value nested too deep, `INF`/`NAN`, an increment past the range of numbers, a path segment starting with a space | `Ovos\Exception`, nothing changed |
 | a write that reached no server: no connection, the function library not loaded | `Ovos\Exception`, nothing changed |
+| a write under a lock of this request, on the path or above it, that ran out | `Ovos\Exception`, nothing changed |
 | two paths of one `getMany()` that share a key of the answer | `Ovos\Exception`, nothing read |
 | the memory limit (`OOM`), a read timeout | phpredis' `RedisException` |
 | a logout or an id change that could not be done | an exception, never a silent success |

@@ -24,12 +24,16 @@ use Throwable;
 use UnitEnum;
 use Redis as RedisClient;
 use RedisCluster as RedisClusterClient;
+use RedisClusterException;
+use RedisException;
 
+use function array_filter;
 use function array_is_list;
 use function array_key_exists;
 use function array_keys;
 use function array_map;
 use function array_pop;
+use function array_search;
 use function array_slice;
 use function array_values;
 use function base64_decode;
@@ -81,13 +85,14 @@ use const JSON_UNESCAPED_UNICODE;
  * its id, only releaseAll() covers the locks of every id; the only state
  * kept here is the set of value locks this store holds.
  *
- * Writes honor foreign locks server-side: the Lua functions check the lock
- * keys atomically with the write and refuse while one is held - the store
- * waits for one release and retries (then regardless of the locks:
- * availability over strictness, the lock TTL bounds the wait). A lock
- * counts as this store's only while its key holds the token it was taken
- * with: a lock that expired and was taken by another request is that
- * request's.
+ * Reads and writes honor foreign locks server-side: the Lua functions check
+ * the lock keys atomically with the call and refuse while one is held - the
+ * store waits while the value is locked, by its holder or by one that took
+ * the lock meanwhile, within the budget of wait_attempts waits (see
+ * untilFree()); then a read reads what is there and a write goes past the
+ * other requests' locks. A lock counts as this store's only while its key
+ * holds the token it was taken with: a lock that expired is not its own,
+ * and a write under it is refused and throws (see write()).
  *
  * A write the retired mark refuses is dropped and answered as such: false
  * from set(), remove(), increment() and append(), -1 from rename() and
@@ -154,6 +159,18 @@ class Store
 	 * retired mark, 1 and up the foreign value locks
 	 */
 	public const string LOCKED = '__locked__:';
+	
+	/**
+	 * The reply marker of a write refused because a lock this store took
+	 * has run out, followed by the index of that lock as LOCKED counts it
+	 */
+	protected const string LOST = '__lost__:';
+	
+	/**
+	 * How many times a move is asked again when its reply was lost (a read
+	 * timeout, a connection broken while it ran)
+	 */
+	protected const int MOVE_RETRIES = 2;
 	
 	/**
 	 * The reply of a read on an ended id: the mark exists, or the document
@@ -243,10 +260,11 @@ class Store
 	protected int $lifetime;
 	
 	/**
-	 * The tokens of the value locks this store holds, by lock id: recorded
+	 * The tokens of the value locks this store took, by lock id: recorded
 	 * by lock() only when the lock key holds the token MemoLock took it
-	 * with, given up by release()/releaseAll(), and forgotten when a
-	 * refusal shows that another request holds the lock now
+	 * with, given up by release()/releaseAll(), and forgotten when a write
+	 * finds the lock run out. A token stays while the lock has run out, so
+	 * that a write under it is refused rather than sent without it
 	 *
 	 * @var array<string, string>
 	 */
@@ -337,10 +355,9 @@ class Store
 	
 	/**
 	 * Reads the value at a nested path - only this value travels over
-	 * the wire; when the value is locked by a lock this store does not
-	 * hold, waits for the lock holder to write (or the lock to expire)
-	 * before reading. On an ended id (see the class) nothing is read and
-	 * $ended turns true
+	 * the wire; while the value is locked by another request, waits for
+	 * the lock to go (see untilFree()) before reading. On an ended id (see
+	 * the class) nothing is read and $ended turns true
 	 */
 	public function get(
 		string $sessionId,
@@ -452,8 +469,7 @@ class Store
 			}
 		}
 		
-		$matches = $this->fetch($sessionId, array_values($keyed), array_values($lockIds), $seen, $ended,
-			untilFree: true);
+		$matches = $this->fetch($sessionId, array_values($keyed), array_values($lockIds), $seen, $ended);
 		
 		$values = [];
 		foreach(array_keys($keyed) as $index => $key)
@@ -560,19 +576,21 @@ class Store
 	}
 	
 	/**
-	 * Writes the value at a nested path, creating missing parents; a value
-	 * locked by a lock this store does not hold is only written after that
-	 * lock's release (checked atomically with the write on the Lua side).
-	 * A lock this store holds on the path stays held. False when the id is
-	 * ended and the write was dropped (see the class, $seen among it). The
-	 * root is always a map: an empty value writes the empty map. $beforeSend
-	 * runs once the value is encoded, right before the write is sent
+	 * Writes the value at a nested path, creating missing parents; while
+	 * the value is locked by another request, the write waits for the lock
+	 * to go (see write(), checked atomically with the write on the Lua
+	 * side). A lock this store holds on the path stays held. False when the
+	 * id is ended and the write was dropped (see the class, $seen among it).
+	 * The root is always a map: an empty value writes the empty map.
+	 * $beforeSend runs once the value is encoded, right before the write is
+	 * sent
 	 *
 	 * @throws Exception for a root that is no map, a value the session
 	 *         cannot store (see normalize()) - both before anything is sent -
 	 *         a list with entries in the way of the path (nothing is
-	 *         changed), a value nested deeper than RedisJSON keeps, and a
-	 *         write that failed
+	 *         changed), a value nested deeper than RedisJSON keeps, a lock of
+	 *         this store on the path or above it that ran out (nothing is
+	 *         written), and a write that failed
 	 */
 	public function set(
 		string $sessionId,
@@ -743,10 +761,15 @@ class Store
 	 * and stamps the new id of a moved document in. Returns 1 when a
 	 * document moved, 0 when there was none and -1 when the old id was
 	 * already ended (its mark exists, or the document the caller has seen is
-	 * gone): then nothing moves and nothing is marked
+	 * gone): then nothing moves and nothing is marked. A call whose reply
+	 * was lost is asked again, up to MOVE_RETRIES times, with the same new
+	 * id: the move answers a second run as it answered the first, so it is
+	 * sent as a repeatable call too (see Functions::callRepeatable())
 	 *
 	 * @throws Exception when the call failed, also without a connection:
-	 *         the id may not have changed
+	 *         the id did not change
+	 * @throws RedisException|RedisClusterException when no try got a reply:
+	 *         the move may have run, and then the old id is ended
 	 */
 	public function rename(
 		string $sessionId,
@@ -771,7 +794,36 @@ class Store
 			$this->flag($seen),
 		];
 		
-		return $this->moved($this->functions->call('session_rename', $keys, $args));
+		// a reply that never came may hide a move that ran: until a try answers with the move's own
+		// answer, it is asked again
+		$lost = null;
+		for($try = 0; $try <= static::MOVE_RETRIES; $try++)
+		{
+			// a connect that failed holds getClient() back for a while: a retry connects all the same
+			if($lost !== null && $this->connection->isConnected() === false)
+			{
+				$this->connection->connect();
+			}
+			
+			try
+			{
+				$reply = $this->functions->callRepeatable('session_rename', $keys, $args);
+			}
+			catch(RedisException|RedisClusterException $exception)
+			{
+				$lost??= $exception;
+				
+				continue;
+			}
+			
+			// before a lost reply an error or a missing connection is the answer; after one it is not
+			if($lost === null || is_int($reply) === true)
+			{
+				return $this->moved($reply);
+			}
+		}
+		
+		throw $lost;
 	}
 	
 	/**
@@ -995,10 +1047,9 @@ class Store
 	
 	/**
 	 * Reads the paths in one call with the lock checks of $lockIds riding
-	 * along (see checkedCall(), and checkedCallUntilFree() with $untilFree).
-	 * The matches of each path, in order: empty for a path that holds no
-	 * value, for every path of an ended id - $ended turns true then - and
-	 * for every path without a connection
+	 * along (see checkedCall()). The matches of each path, in order: empty
+	 * for a path that holds no value, for every path of an ended id -
+	 * $ended turns true then - and for every path without a connection
 	 *
 	 * @param list<list<int|string>> $paths
 	 * @return list<array>
@@ -1009,13 +1060,10 @@ class Store
 		array $lockIds,
 		bool $seen = false,
 		?bool &$ended = null,
-		bool $untilFree = false,
 	): array
 	{
 		$arguments = [count($paths), $this->flag($seen), ...array_map($this->encodePath(...), $paths)];
-		$reply = $untilFree === true
-			? $this->checkedCallUntilFree('session_get', $sessionId, $lockIds, $arguments)
-			: $this->checkedCall('session_get', $sessionId, $lockIds, $arguments);
+		$reply = $this->checkedCall('session_get', $sessionId, $lockIds, $arguments);
 		
 		$ended = $reply === self::ENDED;
 		$matches = is_string($reply) === true && $ended === false
@@ -1081,8 +1129,8 @@ class Store
 	}
 	
 	/**
-	 * Forgets a lock this store held that another request holds now: it is
-	 * not released, and MemoLock forgets it too, so a wait for it waits
+	 * Forgets a lock of this store that has run out: it is not released,
+	 * and MemoLock forgets it too
 	 */
 	protected function forget(
 		string $lockId,
@@ -1120,11 +1168,25 @@ class Store
 	}
 	
 	/**
+	 * The ids among $lockIds of the locks this store took
+	 *
+	 * @return list<string>
+	 */
+	protected function ownLockIds(
+		array $lockIds,
+	): array
+	{
+		return array_values(array_filter($lockIds,
+			fn(string $lockId): bool => array_key_exists($lockId, $this->lockTokens)));
+	}
+	
+	/**
 	 * Calls a read function with the id's retired mark and the lock keys of
-	 * $lockIds - the Lua side answers an ended id at once, and a refusal for
-	 * a lock another request holds; that lock is awaited once and the
-	 * function called again without the lock checks. Returns the function's
-	 * reply
+	 * $lockIds, each with the token this store took it with ('' for none):
+	 * the Lua side answers an ended id at once, and a refusal for a lock
+	 * another request holds, which is waited for (see untilFree()). Once the
+	 * waits are used up, the function is called without the lock checks.
+	 * Returns the function's reply
 	 */
 	protected function checkedCall(
 		string $function,
@@ -1133,52 +1195,11 @@ class Store
 		array $arguments,
 	): mixed
 	{
-		[$lockKeys, $tokens] = $this->lockArguments($lockIds);
-		
-		$reply = $this->functions->call($function,
-			[$this->key($sessionId), $this->retiredKey($sessionId), ...$lockKeys],
-			[...$arguments, ...$tokens],
-			readOnly: true,
-		);
-		
-		// a read's refusal counts the lock keys from 0
-		$refused = $this->refusedAt($reply);
-		if($refused === null)
+		return $this->untilFree(function(bool $past) use ($function, $sessionId, $lockIds, $arguments): array
 		{
-			return $reply;
-		}
-		
-		$lockId = $lockIds[$refused] ?? $lockIds[0];
-		$this->forget($lockId);
-		$this->memoLock->waitForRelease($lockId);
-		
-		return $this->functions->call($function,
-			[$this->key($sessionId), $this->retiredKey($sessionId)],
-			$arguments,
-			readOnly: true,
-		);
-	}
-	
-	/**
-	 * Calls a read function as checkedCall() does, until no lock of $lockIds
-	 * is held by another request: each refusal waits for the lock it names,
-	 * and the checks ride along again. The waits share the budget of a single
-	 * read (see MemoLock\Redis::waitForRelease()): wait_attempts of them, the
-	 * window halved after one that ran out. Once it is used up, the function
-	 * is called without the lock checks. Returns the function's reply
-	 */
-	protected function checkedCallUntilFree(
-		string $function,
-		string $sessionId,
-		array $lockIds,
-		array $arguments,
-	): mixed
-	{
-		$attempts = $this->memoLock->getQueueWaitAttempts();
-		$windowMs = $windowJitterMs = $this->memoLock->getQueueLockTtlMs();
-		for($attempt = 0; $attempt <= $attempts; $attempt++)
-		{
-			[$lockKeys, $tokens] = $this->lockArguments($lockIds);
+			// past the locks the value is read as it is
+			$checked = $past === true ? [] : $lockIds;
+			[$lockKeys, $tokens] = $this->lockArguments($checked);
 			
 			$reply = $this->functions->call($function,
 				[$this->key($sessionId), $this->retiredKey($sessionId), ...$lockKeys],
@@ -1188,7 +1209,46 @@ class Store
 			
 			// a read's refusal counts the lock keys from 0
 			$refused = $this->refusedAt($reply);
-			if($refused === null)
+			$lockId = $refused !== null
+				? $checked[$refused] ?? $checked[0]
+				: null;
+			
+			// a lock of this store that another request holds now: MemoLock
+			// stops counting it as this request's, while the store keeps its
+			// token, so a write under it is refused
+			if($lockId !== null
+				&& array_key_exists($lockId, $this->lockTokens) === true)
+			{
+				$this->memoLock->released($lockId);
+			}
+			
+			return [$reply, $lockId];
+		});
+	}
+	
+	/**
+	 * Runs $call until no lock another request holds is in its way: $call
+	 * sends the call with the lock checks ($past false) and answers its
+	 * reply with the id of the lock that held it up, null when none did.
+	 * That lock is waited for while it is held, by its holder or by one that
+	 * took it meanwhile, and the call is sent again. The waits share one
+	 * budget: wait_attempts of them, one that ended with a release included,
+	 * the window halved after one that ran out. Once it is used up, $call
+	 * sends the call past the other requests' locks ($past true). Returns the
+	 * reply
+	 *
+	 * @param Closure(bool): array{0: mixed, 1: ?string} $call
+	 */
+	protected function untilFree(
+		Closure $call,
+	): mixed
+	{
+		$attempts = $this->memoLock->getQueueWaitAttempts();
+		$windowMs = $windowJitterMs = $this->memoLock->getQueueLockTtlMs();
+		for($attempt = 0; $attempt <= $attempts; $attempt++)
+		{
+			[$reply, $lockId] = $call(false);
+			if($lockId === null)
 			{
 				return $reply;
 			}
@@ -1199,35 +1259,32 @@ class Store
 				break;
 			}
 			
-			$lockId = $lockIds[$refused] ?? $lockIds[0];
-			$this->forget($lockId);
 			if($this->memoLock->waitForAny([$lockId], $windowJitterMs) === false)
 			{
-				// as waitForRelease(): a shorter window after one that ran out
+				// a shorter window after one that ran out
 				$windowMs/= 2;
 				$windowJitterMs = $windowMs + random_int(0, (int)($windowMs * 0.5));
 			}
 		}
 		
-		return $this->functions->call($function,
-			[$this->key($sessionId), $this->retiredKey($sessionId)],
-			$arguments,
-			readOnly: true,
-		);
+		return $call(true)[0];
 	}
 	
 	/**
 	 * Calls a write function with the id's retired mark and the path's
-	 * lock keys passed as extra KEYS, each lock's token this store holds as
-	 * extra ARGV - the Lua side refuses to write to an ended id or over a
-	 * value locked by another request (the check and the write are
-	 * atomic); an ended id drops the write, a lock is awaited once and the
-	 * write retried regardless of the locks: availability over strictness,
-	 * the lock TTL bounds the wait
-	 * Returns the function's reply, a refusal (see ended()) for a dropped
-	 * write
+	 * lock keys passed as extra KEYS, each with the token this store took it
+	 * with as extra ARGV - the Lua side refuses, in the same step as the
+	 * write, to write to an ended id, under a lock of this store that ran
+	 * out, or over a value locked by another request. An ended id drops the
+	 * write; another request's lock is waited for (see untilFree()), and
+	 * once the waits are used up the write goes past the other requests'
+	 * locks, the store's own still checked. Returns the function's reply, a
+	 * refusal (see ended()) for a dropped write
 	 *
-	 * @throws Exception for a write that cannot be done (see written())
+	 * @throws Exception for a lock of this store on the path or above it
+	 *         that ran out - nothing is written, as the value may have
+	 *         changed since it was read under the lock - and for a write
+	 *         that cannot be done (see written())
 	 */
 	protected function write(
 		string $function,
@@ -1237,30 +1294,56 @@ class Store
 	): mixed
 	{
 		$lockIds = $this->lockScope($sessionId, $path);
-		[$lockKeys, $tokens] = $this->lockArguments($lockIds);
 		
-		// the mark first: an ended id is refused at 0 and never waits
-		$result = $this->written($path, $this->functions->call($function,
-			[$this->key($sessionId), $this->retiredKey($sessionId), ...$lockKeys],
-			[...$arguments, ...$tokens],
-		));
-		
-		$refused = $this->refusedAt($result);
-		if($refused === null || $refused === 0)
+		return $this->untilFree(function(bool $past) use ($function, $sessionId, $path, $arguments, $lockIds): array
 		{
-			return $result;
-		}
-		
-		// a lock this store took and another request holds now is not its own
-		$lockId = $lockIds[$refused - 1] ?? $lockIds[0];
+			// past the other requests' locks the store's own still ride along
+			$checked = $past === true ? $this->ownLockIds($lockIds) : $lockIds;
+			[$lockKeys, $tokens] = $this->lockArguments($checked);
+			
+			// the mark first: an ended id is refused at 0 and never waits
+			$result = $this->written($path, $this->functions->call($function,
+				[$this->key($sessionId), $this->retiredKey($sessionId), ...$lockKeys],
+				[...$arguments, ...$tokens],
+			));
+			
+			$lost = $this->lostAt($result);
+			if($lost !== null)
+			{
+				$this->throwLost($checked[$lost - 1] ?? $checked[0], $lockIds, $path);
+			}
+			
+			$refused = $this->refusedAt($result);
+			$lockId = $refused !== null && $refused > 0
+				? $checked[$refused - 1] ?? $checked[0]
+				: null;
+			
+			return [$result, $lockId];
+		});
+	}
+	
+	/**
+	 * Throws for a write refused under the lock $lockId of this store, which
+	 * has run out: the lock is forgotten, and the message names the lock and
+	 * the write by their paths
+	 *
+	 * @throws Exception always
+	 */
+	protected function throwLost(
+		string $lockId,
+		array $lockIds,
+		array $path,
+	): never
+	{
 		$this->forget($lockId);
-		$this->memoLock->waitForRelease($lockId);
 		
-		// the holder had its chance - only an ended id still refuses, the
-		// id may have been ended during the wait
-		return $this->written($path, $this->functions->call($function,
-			[$this->key($sessionId), $this->retiredKey($sessionId)],
-			$arguments,
+		// a lock's place in the scope is the number of segments it covers
+		$level = (int)array_search($lockId, $lockIds, true);
+		
+		throw new Exception(sprintf(
+			'The session lock of %s ran out before the write to %s: nothing was written.',
+			static::where(array_slice($path, 0, $level)),
+			static::where($path),
 		));
 	}
 	
@@ -1375,6 +1458,23 @@ class Store
 		}
 		
 		return (int)substr($result, strlen(self::LOCKED));
+	}
+	
+	/**
+	 * The index of the lock whose running out refused a write (see LOST),
+	 * null for any other reply
+	 */
+	protected function lostAt(
+		mixed $result,
+	): ?int
+	{
+		if(is_string($result) === false
+			|| str_starts_with($result, self::LOST) === false)
+		{
+			return null;
+		}
+		
+		return (int)substr($result, strlen(self::LOST));
 	}
 	
 	/**

@@ -42,8 +42,9 @@ use function time;
  * value locked by another request waits for that release. Writes honor
  * foreign locks server-side: the Lua functions check the lock keys
  * atomically with the write and refuse while one is held - the caller
- * waits for one release and retries (then regardless of the locks:
- * availability over strictness, the lock TTL bounds the wait).
+ * waits while the value is locked, within the wait budget, and then goes
+ * ahead (availability over strictness, the lock TTL bounds each wait). A
+ * write under a lock of this request that ran out throws, nothing written.
  *
  * destroy() and rename() leave a retired mark on the old id for
  * RETIRED_SECONDS: a write to that id from a request still running on
@@ -446,11 +447,14 @@ class RedisJson
 	/**
 	 * Writes the value at a nested path (creating missing parents) and
 	 * releases the lock taken by getLocked(), waking any waiting readers;
-	 * a value locked by ANOTHER request is only written after that lock's
-	 * release (checked atomically with the write on the Lua side)
+	 * while the value is locked by ANOTHER request, the write waits for the
+	 * lock to go, within the wait budget (checked atomically with the write
+	 * on the Lua side)
 	 *
 	 * @throws Exception for a value the session cannot store, before
-	 *         anything is sent (see the store's normalize())
+	 *         anything is sent (see the store's normalize()), and for a lock
+	 *         of this request on the path or above it that ran out: another
+	 *         request may have changed the value since, nothing is written
 	 */
 	public function set(
 		array $path,
@@ -762,8 +766,10 @@ class RedisJson
 	 * the handler keeps the old id and isRetired() turns true
 	 *
 	 * @throws Exception when the call failed, also when Redis cannot be
-	 *         reached: the handler keeps the old id. Without a reply the move
-	 *         may still have run, and then the old id is ended
+	 *         reached: the handler keeps the old id. A move whose reply was
+	 *         lost is asked again (see the store's rename()); only when no
+	 *         try got a reply does it throw, and then the move may still have
+	 *         run and the old id be ended
 	 */
 	public function rename(
 		string $newSessionId,

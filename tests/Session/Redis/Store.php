@@ -28,15 +28,24 @@ use function array_filter;
 use function bin2hex;
 use function count;
 use function date;
+use function fclose;
+use function fgets;
 use function file_get_contents;
+use function fwrite;
 use function hash;
+use function hrtime;
 use function implode;
 use function is_array;
 use function is_file;
 use function is_string;
+use function max;
 use function microtime;
 use function random_bytes;
+use function sprintf;
 use function str_contains;
+use function stream_set_timeout;
+use function stream_socket_client;
+use function strlen;
 use function substr;
 use function time;
 use function unlink;
@@ -274,6 +283,213 @@ class Store extends Test
 		$this->stores[] = $store;
 		
 		return $store->useMemoLock($memoLock);
+	}
+	
+	/**
+	 * A store under the test prefix whose MemoLock or Lua calls a rule can
+	 * replace (useMemoLock(), useFunctions())
+	 */
+	protected function adjustableStore(
+		int $lockTtlMs = 3000,
+		int $waitAttempts = 3,
+		?Connection $connection = null,
+	): SessionStore
+	{
+		$store = new class(
+			$connection ?? $this->connection,
+			$this->queueConnection,
+			self::PREFIX,
+			new ArrayObject([
+				'lifetime' => 60,
+				'lock' => [
+					'enabled' => true,
+					'lock_ttl_ms' => $lockTtlMs,
+					'wait_attempts' => $waitAttempts,
+				],
+			]),
+		) extends SessionStore
+		{
+			public function useMemoLock(
+				MemoLock $memoLock,
+			): static
+			{
+				$this->memoLock = $memoLock;
+				
+				return $this;
+			}
+			
+			public function useFunctions(
+				Functions $functions,
+			): static
+			{
+				$this->functions = $functions;
+				
+				return $this;
+			}
+		};
+		
+		$this->stores[] = $store;
+		
+		return $store;
+	}
+	
+	/**
+	 * A store whose lock waits run $beforeWait right before each wait
+	 * subscribes and $afterWait right after it ended, before the store looks
+	 * at the lock again
+	 */
+	protected function storeRunningAroundEachWait(
+		Closure $beforeWait,
+		Closure $afterWait,
+		int $lockTtlMs = 5000,
+		int $waitAttempts = 3,
+	): SessionStore
+	{
+		$memoLock = new class(
+			$this->connection,
+			$this->queueConnection,
+			self::PREFIX,
+			new ArrayObject([
+				'queue' => [
+					'enabled' => true,
+					'lock_ttl_ms' => $lockTtlMs,
+					'wait_attempts' => $waitAttempts,
+				],
+			]),
+		) extends MemoLock
+		{
+			public ?Closure $beforeWait = null;
+			
+			public ?Closure $afterWait = null;
+			
+			#[Override]
+			protected function awaitRelease(
+				array $lockKeys,
+				float|int $waitMs,
+			): bool
+			{
+				($this->beforeWait)();
+				$released = parent::awaitRelease($lockKeys, $waitMs);
+				($this->afterWait)();
+				
+				return $released;
+			}
+		};
+		$memoLock->beforeWait = $beforeWait;
+		$memoLock->afterWait = $afterWait;
+		
+		return $this->adjustableStore($lockTtlMs, $waitAttempts)
+			->useMemoLock($memoLock);
+	}
+	
+	/**
+	 * A store whose Lua calls go through $spy: it is given the function, its
+	 * keys and a closure that sends the call, and answers in the call's place
+	 *
+	 * @param Closure(string, list<string>, Closure(): mixed): mixed $spy
+	 */
+	protected function spiedStore(
+		Closure $spy,
+		int $lockTtlMs = 3000,
+		int $waitAttempts = 3,
+		?Connection $connection = null,
+	): SessionStore
+	{
+		$connection ??= $this->connection;
+		
+		$functions = new class(SessionStore::LIBRARIES, $connection, self::PREFIX) extends Functions
+		{
+			public ?Closure $spy = null;
+			
+			#[Override]
+			public function call(
+				string $function,
+				array $keys = [],
+				array $args = [],
+				bool $readOnly = false,
+				bool $long = false,
+			): mixed
+			{
+				return ($this->spy)($function, $keys,
+					fn(): mixed => parent::call($function, $keys, $args, $readOnly, $long));
+			}
+		};
+		$functions->spy = $spy;
+		
+		return $this->adjustableStore($lockTtlMs, $waitAttempts, $connection)
+			->useFunctions($functions);
+	}
+	
+	/**
+	 * A connection to the test server whose connects fail while $failures
+	 * counts down, as against a server that does not answer
+	 */
+	protected function failingConnection(): Connection
+	{
+		return new class($this->connectionConfig) extends Connection
+		{
+			public int $failures = 0;
+			
+			#[Override]
+			public function connect(): bool
+			{
+				if($this->failures > 0)
+				{
+					$this->failures--;
+					
+					return false;
+				}
+				
+				return parent::connect();
+			}
+		};
+	}
+	
+	/**
+	 * Keeps the test server busy for about $busyMs from now: a Lua loop sent
+	 * on a connection of its own, which the server runs to the end before it
+	 * serves anyone else. Returns that connection's socket, for the caller to
+	 * read the loop's reply from and close
+	 *
+	 * @return resource
+	 */
+	protected function keepBusy(
+		RedisClient $admin,
+		int $busyMs,
+	): mixed
+	{
+		$script = 'local x = 0 for i = 1, tonumber(ARGV[1]) do x = x + i end return 1';
+		
+		// the rounds that take $busyMs, measured once the script is loaded and the server warm, and once
+		// more at about that length
+		$admin->eval($script, ['1000000'], 0);
+		$rounds = 3000000;
+		for($pass = 0; $pass < 2; $pass++)
+		{
+			$startedAt = hrtime(true);
+			$admin->eval($script, [(string)$rounds], 0);
+			$rounds = (int)($rounds * $busyMs / max(1, (hrtime(true) - $startedAt) / 1e6));
+		}
+		
+		$address = sprintf('tcp://%s:%d', $this->connectionConfig->host, (int)($this->connectionConfig->port ?? 6379));
+		$socket = stream_socket_client($address, $code, $message, 2.0);
+		if($socket === false)
+		{
+			throw new SkipException('no second connection to the server: ' . $message);
+		}
+		
+		$command = ['EVAL', $script, '0', (string)$rounds];
+		$request = '*' . count($command) . "\r\n";
+		foreach($command as $part)
+		{
+			$request.= '$' . strlen($part) . "\r\n" . $part . "\r\n";
+		}
+		fwrite($socket, $request);
+		
+		// the server takes up the loop before the call that follows
+		usleep(20000);
+		
+		return $socket;
 	}
 	
 	/**
@@ -827,6 +1043,169 @@ class Store extends Test
 	}
 	
 	/**
+	 * RULE: a move asked again with the new id its first run took answers as
+	 * that run did - 1 for a moved document, also for a caller that has seen
+	 * it, 0 for none - and changes nothing; a move of the same old id to
+	 * another new id still finds it ended.
+	 * Falsify: drop the look at an earlier run's mark from session_rename.
+	 */
+	public function aMoveAskedAgainAnswersAsTheFirstTime(): bool
+	{
+		$store = $this->store();
+		$client = $this->connection->getClient();
+		$moved = $this->id();
+		$movedTo = $this->id();
+		$seen = $this->id();
+		$seenTo = $this->id();
+		$empty = $this->id();
+		$emptyTo = $this->id();
+		$store->set($moved, ['v'], 1);
+		$store->set($seen, ['v'], 2);
+		
+		$answers = [
+			$store->rename($moved, $movedTo),
+			$store->rename($moved, $movedTo),
+			$store->rename($seen, $seenTo, seen: true),
+			$store->rename($seen, $seenTo, seen: true),
+			$store->rename($empty, $emptyTo),
+			$store->rename($empty, $emptyTo),
+			$store->rename($moved, $this->id()),
+		];
+		
+		return $answers === [1, 1, 1, 1, 0, 0, -1]
+			&& $store->get($movedTo, ['v']) === 1
+			&& $store->get($seenTo, ['v']) === 2
+			&& $client->get($this->key($moved, 'retired')) === $movedTo
+			&& $client->get($this->key($empty, 'retired')) === $emptyTo
+			&& $store->exists($emptyTo) === false;
+	}
+	
+	/**
+	 * RULE: a move whose reply was lost is asked again until a try answers
+	 * with the move's own answer, also within the wait a failed connect
+	 * starts: the first try runs and its reply is lost with the connection,
+	 * the second finds no connection, the third answers 1 - the document is
+	 * at the new id and the old id's mark names it.
+	 * Falsify: drop the connect before a retry in rename(); take a false
+	 * after a lost reply for the answer.
+	 */
+	public function aMoveWhoseReplyWasLostIsAskedAgain(): bool
+	{
+		$connection = $this->failingConnection();
+		$connection->connect();
+		$tries = 0;
+		$store = $this->spiedStore(
+			static function(string $function, array $keys, Closure $send) use ($connection, &$tries): mixed
+			{
+				if($function !== 'session_rename'
+					|| ++$tries > 1)
+				{
+					return $send();
+				}
+				
+				// the move runs, the connection breaks before its reply, and the next connect fails
+				$send();
+				$connection->getClient()->close();
+				$connection->failures = 1;
+				
+				throw new RedisException('read error on connection');
+			},
+			connection: $connection,
+		);
+		$oldId = $this->id();
+		$newId = $this->id();
+		$store->set($oldId, ['v'], 1);
+		
+		try
+		{
+			$moved = $store->rename($oldId, $newId, seen: true);
+		}
+		catch(Throwable)
+		{
+			$moved = null;
+		}
+		
+		return $moved === 1
+			&& $tries === 3
+			&& $store->get($newId, ['v']) === 1
+			&& $this->connection->getClient()->get($this->key($oldId, 'retired')) === $newId
+			&& $store->exists($oldId) === false;
+	}
+	
+	/**
+	 * RULE: an id change whose reply the server sent too late is not lost:
+	 * the move ran after the client had given up on it, is asked again and
+	 * answers 1, the document is at the new id and the old id's mark names
+	 * it. The server is kept busy past the client's read timeout; only where
+	 * TESTS[EXCLUSIVE_SERVERS] allows it, skipped when the first try was
+	 * answered in time.
+	 * Falsify: let rename() throw the first lost reply at once.
+	 */
+	public function anIdChangeAnsweredTooLateIsNotLost(): bool
+	{
+		$admin = $this->exclusiveAdmin()->getClient();
+		$config = new ArrayObject($this->connectionConfig->getArrayCopy());
+		$config->read_timeout = 0.2;
+		$tries = [];
+		$store = $this->spiedStore(
+			static function(string $function, array $keys, Closure $send) use (&$tries): mixed
+			{
+				if($function !== 'session_rename')
+				{
+					return $send();
+				}
+				
+				try
+				{
+					return $tries[] = $send();
+				}
+				catch(Throwable $throwable)
+				{
+					$tries[] = 'lost';
+					
+					throw $throwable;
+				}
+			},
+			connection: new Connection($config),
+		);
+		$oldId = $this->id();
+		$newId = $this->id();
+		$store->set($oldId, ['v'], 1);
+		
+		// busy past one read timeout and well before three: the first try times out, a retry gets through
+		$socket = $this->keepBusy($admin, 350);
+		try
+		{
+			try
+			{
+				$moved = $store->rename($oldId, $newId, seen: true);
+			}
+			catch(Throwable)
+			{
+				$moved = null;
+			}
+		}
+		finally
+		{
+			// the loop's reply, once the server is free again
+			stream_set_timeout($socket, 2);
+			fgets($socket);
+			fclose($socket);
+			$admin->close();
+		}
+		
+		if(($tries[0] ?? null) !== 'lost')
+		{
+			throw new SkipException('the server answered the first try in time');
+		}
+		
+		return $moved === 1
+			&& $store->get($newId, ['v']) === 1
+			&& $this->connection->getClient()->get($this->key($oldId, 'retired')) === $newId
+			&& $store->exists($oldId) === false;
+	}
+	
+	/**
 	 * RULE: touch() slides the document's expiration and sends the
 	 * caller's commands after it.
 	 * Falsify: leave out the caller's commands.
@@ -1300,10 +1679,12 @@ class Store extends Test
 	/**
 	 * RULE: a lock this store took is its own only while the lock's key
 	 * holds the store's token: once another request holds it (the lock
-	 * expired and was taken), a write and a read wait for that request,
-	 * and the store neither releases nor counts that lock.
-	 * Falsify: take any lock a token is sent for as the caller's own in
-	 * session_foreign.
+	 * expired and was taken), a write under it is refused at once and
+	 * throws, nothing written, a read waits for that request, and the store
+	 * neither releases nor counts that lock.
+	 * Falsify: answer no loss in session_lost for a lock key that holds
+	 * another token; take any lock a token is sent for as the caller's own
+	 * in session_foreign.
 	 */
 	public function anOwnLockTakenOverByAnotherRequestIsWaitedFor(): bool
 	{
@@ -1322,7 +1703,9 @@ class Store extends Test
 		$client->set($readKey, 'another request', ['PX' => 10000]);
 		
 		$startedAt = microtime(true);
-		$written = $store->set($sessionId, ['v'], 'y');
+		$messages = $this->thrown([
+			static fn(): mixed => $store->set($sessionId, ['v'], 'y'),
+		]);
 		$waited = microtime(true) - $startedAt;
 		
 		$startedAt = microtime(true);
@@ -1331,15 +1714,234 @@ class Store extends Test
 		
 		return is_string($own) === true
 			&& $own !== 'another request'
-			&& $written === true
-			&& $waited >= 0.15
+			&& $messages === ['The session lock of "v" ran out before the write to "v": nothing was written.']
+			&& $waited < 0.15
 			&& $read === 'z'
 			&& $readWaited >= 0.15
-			&& $store->read($sessionId, ['v']) === 'y'
+			&& $store->read($sessionId, ['v']) === 'x'
 			&& $store->release($sessionId, ['v']) === false
 			&& $store->release($sessionId, ['r']) === false
 			&& $client->get($lockKey) === 'another request'
 			&& $client->get($readKey) === 'another request';
+	}
+	
+	/**
+	 * RULE: a write under a lock of the store that ran out writes nothing
+	 * and throws, naming the lock's path and the write's, whatever happened
+	 * since - another request wrote plainly, or locked, wrote and released,
+	 * or nothing - for set(), increment(), append() and remove() alike, and
+	 * for a lock above the path; the lock is forgotten.
+	 * Falsify: answer no loss in session_lost for a lock key that is gone.
+	 */
+	public function aWriteUnderAnOwnLockThatRanOutWritesNothing(): bool
+	{
+		$store = $this->store(lockTtlMs: 100);
+		$other = $this->store();
+		$sessionId = $this->id();
+		$store->set($sessionId, ['v'], 'before');
+		$store->set($sessionId, ['n'], 1);
+		$store->set($sessionId, ['l'], ['a']);
+		$store->set($sessionId, ['b', 'items'], ['p1' => 1]);
+		
+		$store->lock($sessionId, ['v']);
+		$store->lock($sessionId, ['n']);
+		$store->lock($sessionId, ['l']);
+		$store->lock($sessionId, ['b']);
+		// every lock runs out
+		usleep(200000);
+		$other->set($sessionId, ['v'], 'plain');
+		$other->lock($sessionId, ['n']);
+		$other->set($sessionId, ['n'], 5);
+		$other->release($sessionId, ['n']);
+		
+		$messages = $this->thrown([
+			static fn(): mixed => $store->set($sessionId, ['v'], 'holder'),
+			static fn(): mixed => $store->increment($sessionId, ['n']),
+			static fn(): mixed => $store->append($sessionId, ['l'], 'b'),
+			static fn(): mixed => $store->remove($sessionId, ['b', 'items', 'p1']),
+		]);
+		
+		return $messages === [
+				'The session lock of "v" ran out before the write to "v": nothing was written.',
+				'The session lock of "n" ran out before the write to "n": nothing was written.',
+				'The session lock of "l" ran out before the write to "l": nothing was written.',
+				'The session lock of "b" ran out before the write to "b.items.p1": nothing was written.',
+			]
+			&& $store->read($sessionId, ['v']) === 'plain'
+			&& $store->read($sessionId, ['n']) === 5
+			&& $store->read($sessionId, ['l']) === ['a']
+			&& $store->read($sessionId, ['b', 'items']) === ['p1' => 1]
+			&& $store->release($sessionId, ['v']) === false
+			&& $store->release($sessionId, ['b']) === false;
+	}
+	
+	/**
+	 * RULE: once a write's waits are spent it goes past the other requests'
+	 * locks, never past its own: a lock of the store that ran out while the
+	 * write waited for another request's lock above it refuses the write
+	 * sent past the locks, and nothing is written.
+	 * Falsify: send the write past every lock, the store's own included, in
+	 * write().
+	 */
+	public function aWritePastItsWaitsStillChecksItsOwnLocks(): bool
+	{
+		$client = $this->connection->getClient();
+		$sessionId = $this->id();
+		$ownKey = $this->key($sessionId, 'a.v', 'lock');
+		$store = $this->spiedStore(
+			static function(string $function, array $keys, Closure $send) use ($client, $ownKey): mixed
+			{
+				// the store's lock lives while the write waits, and runs out right before the write sent
+				// past the other requests' locks, which carries that lock alone
+				if($function === 'session_set'
+					&& count($keys) === 3)
+				{
+					$client->del($ownKey);
+				}
+				elseif($function === 'session_set')
+				{
+					$client->pExpire($ownKey, 30000);
+				}
+				
+				return $send();
+			},
+			lockTtlMs: 200,
+			waitAttempts: 1,
+		);
+		$store->set($sessionId, ['a', 'v'], 'before');
+		$store->lock($sessionId, ['a', 'v']);
+		$client->set($this->key($sessionId, 'a', 'lock'), 'another request', ['PX' => 30000]);
+		
+		$messages = $this->thrown([
+			static fn(): mixed => $store->set($sessionId, ['a', 'v'], 'past'),
+		]);
+		
+		return $messages === ['The session lock of "a.v" ran out before the write to "a.v": nothing was written.']
+			&& $store->read($sessionId, ['a', 'v']) === 'before';
+	}
+	
+	/**
+	 * RULE: a write or a read held up by another request's lock waits on
+	 * when a third request took the lock between the wait's end and the
+	 * call sent again: the call lands once that lock is gone too, within
+	 * its wait budget.
+	 * Falsify: send the call past the locks after the first wait in
+	 * untilFree().
+	 */
+	public function aHeldUpCallWaitsWhileTheLockIsTakenAgain(): bool
+	{
+		$client = $this->connection->getClient();
+		$sessionId = $this->id();
+		$lockKey = $this->key($sessionId, 'v', 'lock');
+		$takeAgain = false;
+		$store = $this->spiedStore(
+			static function(string $function, array $keys, Closure $send) use ($client, $lockKey, &$takeAgain): mixed
+			{
+				// once the lock went, a third request takes it before the held-up call is sent again
+				if($takeAgain === true
+					&& (int)$client->exists($lockKey) === 0)
+				{
+					$takeAgain = false;
+					$client->set($lockKey, 'third request', ['PX' => 600]);
+				}
+				
+				return $send();
+			},
+			lockTtlMs: 5000,
+		);
+		$store->set($sessionId, ['v'], 'before');
+		
+		$client->set($lockKey, 'second request', ['PX' => 300]);
+		$takeAgain = true;
+		$startedAt = microtime(true);
+		$written = $store->set($sessionId, ['v'], 'mine');
+		$writeWaited = microtime(true) - $startedAt;
+		$heldAfterWrite = $this->exists($lockKey);
+		
+		$client->set($lockKey, 'second request', ['PX' => 300]);
+		$takeAgain = true;
+		$startedAt = microtime(true);
+		$read = $store->get($sessionId, ['v']);
+		$readWaited = microtime(true) - $startedAt;
+		$heldAfterRead = $this->exists($lockKey);
+		
+		// the second lock goes after 300 ms, the third 600 ms later
+		return $written === true
+			&& $writeWaited >= 0.8
+			&& $heldAfterWrite === false
+			&& $read === 'mine'
+			&& $readWaited >= 0.8
+			&& $heldAfterRead === false;
+	}
+	
+	/**
+	 * RULE: a plain write and a read held up by another request's lock go
+	 * ahead once wait_attempts waits are spent, a wait that ended with a
+	 * release counted as one: under a lock that outlives every wait the
+	 * write lands beside it and the read reads what is there, and under a
+	 * lock released and taken again around every wait each call waits
+	 * wait_attempts times and lands.
+	 * Falsify: leave a wait that ended with a release uncounted in
+	 * untilFree().
+	 */
+	public function aHeldUpCallGoesAheadOnceItsWaitsAreSpent(): bool
+	{
+		$client = $this->connection->getClient();
+		$sessionId = $this->id();
+		$lockKey = $this->key($sessionId, 'v', 'lock');
+		$takeAgain = 0;
+		$waits = 0;
+		$store = $this->storeRunningAroundEachWait(
+			static function() use ($client, $lockKey, &$takeAgain): void
+			{
+				// the holder releases as the wait begins
+				if($takeAgain > 0)
+				{
+					$client->del($lockKey);
+				}
+			},
+			static function() use ($client, $lockKey, &$takeAgain, &$waits): void
+			{
+				// and another request takes the lock once the wait saw it go
+				$waits++;
+				if($takeAgain > 0)
+				{
+					$takeAgain--;
+					$client->set($lockKey, 'another request', ['PX' => 30000]);
+				}
+			},
+			lockTtlMs: 300,
+			waitAttempts: 2,
+		);
+		$store->set($sessionId, ['v'], 'before');
+		
+		// each call waits 300 ms, then 150 to 225 ms
+		$client->set($lockKey, 'another request', ['PX' => 30000]);
+		$startedAt = microtime(true);
+		$written = $store->set($sessionId, ['v'], 'past');
+		$read = $store->get($sessionId, ['v']);
+		$elapsed = microtime(true) - $startedAt;
+		$stillHeld = $client->get($lockKey) === 'another request';
+		
+		// uncounted releases would go on as long as the lock is taken again
+		$takeAgain = 10;
+		$waits = 0;
+		$again = $store->set($sessionId, ['v'], 'again');
+		$writeWaits = $waits;
+		$takeAgain = 10;
+		$waits = 0;
+		$readAgain = $store->get($sessionId, ['v']);
+		$readWaits = $waits;
+		
+		return $written === true
+			&& $read === 'past'
+			&& $elapsed >= 0.85
+			&& $elapsed < 1.6
+			&& $stillHeld === true
+			&& $again === true
+			&& $writeWaits === 2
+			&& $readAgain === 'again'
+			&& $readWaits === 2;
 	}
 	
 	/**
@@ -1512,8 +2114,8 @@ class Store extends Test
 	 * with one path under a lock that goes unreleased after 1 s and another
 	 * under a lock that outlives every wait, it waits wait_attempts times in
 	 * all, the window halved after each that ran out, and then reads.
-	 * Falsify: give each lock Store::checkedCallUntilFree() waits for a
-	 * fresh window and attempts of its own.
+	 * Falsify: give each lock Store::untilFree() waits for a fresh window
+	 * and attempts of its own.
 	 */
 	public function getManyHasTheWaitBudgetOfOneRead(): bool
 	{

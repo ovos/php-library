@@ -1717,6 +1717,51 @@ class RedisJson extends Test
 			&& $session->get(['v']) === 'kept';
 	}
 	
+	/**
+	 * RULE: an update() whose lock ran out while its updater worked writes
+	 * nothing: it throws, the value another request wrote meanwhile stays,
+	 * and the lock that request took since stays held.
+	 * Falsify: let the Lua guard of a write skip the look for a lock that
+	 * ran out.
+	 */
+	public function anUpdateWhoseLockRanOutWritesNothing(): bool
+	{
+		$sessionId = bin2hex(random_bytes(16));
+		$session = $this->bind($sessionId, config: new ArrayObject([
+			'lifetime' => 60,
+			'lock' => [
+				'enabled' => true,
+				'lock_ttl_ms' => 200,
+				'wait_attempts' => 1,
+			],
+		]));
+		// another request on the same session
+		$other = $this->bind($sessionId);
+		$session->set(['v'], 'before');
+		
+		$thrown = null;
+		try
+		{
+			$session->update(['v'], static function() use ($other): mixed
+			{
+				// the updater outlives the lock; meanwhile the other request writes and locks
+				usleep(300000);
+				$other->set(['v'], 'other');
+				$other->getLocked(['v']);
+				
+				return 'mine';
+			});
+		}
+		catch(Exception $exception)
+		{
+			$thrown = $exception->getMessage();
+		}
+		
+		return $thrown === 'The session lock of "v" ran out before the write to "v": nothing was written.'
+			&& $other->get(['v']) === 'other'
+			&& $other->releaseLock(['v']) === true;
+	}
+	
 	public function getManyReadsSeveralPathsAtOnce(): bool
 	{
 		$session = $this->session();
@@ -1920,8 +1965,8 @@ class RedisJson extends Test
 	 * RULE: getMany() reads once none of its paths is covered by another
 	 * request's lock: with two values locked by two other processes, it
 	 * waits for both releases and answers both written values.
-	 * Falsify: let Store::checkedCallUntilFree() call without the checks
-	 * after its first wait.
+	 * Falsify: let Store::untilFree() send the call past the locks after
+	 * its first wait.
 	 */
 	public function getManyWaitsUntilNoPathIsLocked(): bool
 	{

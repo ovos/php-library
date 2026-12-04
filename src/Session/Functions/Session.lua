@@ -19,7 +19,10 @@
 	retired mark first - a refusal there drops the write - and then the
 	value's lock keys, each with the token the caller took it with ('' for
 	none): a lock whose key holds that token is the caller's own, any other
-	held lock refuses - the caller waits for that lock and retries. Reads
+	held lock refuses - the caller waits for that lock and retries. A lock
+	the caller sent a token for whose key holds that token no more has run
+	out: the write answers "__lost__:<n>" (n counted as for "__locked__")
+	and writes nothing, as the value may have changed since. Reads
 	take the retired mark and check the lock keys the same way. Every write
 	and read also takes a "seen" flag, '1' from a caller that has seen the
 	document: for that caller a document that is gone means the id was
@@ -137,6 +140,21 @@ local function session_foreign(keys, first, args, token_first)
 	return nil
 end
 
+-- The 0-based index (among keys[first..]) of the first lock the caller
+-- sent a token for (args[token_first..]) whose key holds that token no
+-- more: the lock ran out, and another request may have written since; nil
+-- while the caller holds every lock it sent a token for
+local function session_lost(keys, first, args, token_first)
+	for i = first, #keys do
+		local token = args[token_first + i - first]
+		if token ~= nil and token ~= '' and redis.call('GET', keys[i]) ~= token then
+			return i - first
+		end
+	end
+
+	return nil
+end
+
 -- Whether the id is ended: its retired mark (keys[2]) exists, or the
 -- caller has seen the document (seen = '1') and it is gone
 local function session_ended(keys, seen)
@@ -147,13 +165,20 @@ local function session_ended(keys, seen)
 	return seen == '1' and redis.call('EXISTS', keys[1]) == 0
 end
 
--- The "__locked__:<n>" marker of a write that must not happen: the id is
--- ended (n = 0, see session_ended) - a write must not revive it - or
--- another request holds one of the value's locks (keys[3..]: n = 1 and
--- up); nil when the write may go ahead
+-- The marker of a write that must not happen: "__locked__:0" when the id
+-- is ended (see session_ended) - a write must not revive it;
+-- "__lost__:<n>" when a lock the caller took has run out (keys[3..]: n = 1
+-- and up), held by another request now or not; "__locked__:<n>" when
+-- another request holds one of the value's locks; nil when the write may
+-- go ahead
 local function session_refused(keys, args, seen, token_first)
 	if session_ended(keys, seen) then
 		return '__locked__:0'
+	end
+
+	local lost = session_lost(keys, 3, args, token_first)
+	if lost then
+		return '__lost__:' .. (lost + 1)
 	end
 
 	local foreign = session_foreign(keys, 3, args, token_first)
@@ -495,7 +520,10 @@ redis.register_function
 -- fourth key, the activity set, the old id leaves it and the new id of a
 -- moved document is stamped into it in the same step: nothing is left to
 -- do once the move is done, and no logout can come between the move and
--- the stamp
+-- the stamp. Asked again with the same new id, after its reply was lost,
+-- it finds the mark naming that id and answers as its first run did: 1
+-- when the new document is there, 0 when there was nothing to move, -1
+-- for a caller that has seen the document and finds it gone since
 -- Multi-key: on a Redis Cluster all keys must share a hash slot
 -- keys: [old document, new document, retired mark?, activity?]
 -- args: [ttl_ms, retired_ms?, new_id?, now?, old_id?, seen?]
@@ -505,6 +533,18 @@ local function session_rename(keys, args)
 	local ttl_ms = args[1]
 
 	if keys[3] then
+		-- the mark of an earlier run of this move: done in that run's step
+		if args[3] and redis.call('GET', keys[3]) == args[3] then
+			if redis.call('EXISTS', new_key) == 1 then
+				return 1
+			end
+			if args[6] == '1' then
+				return -1
+			end
+
+			return 0
+		end
+
 		if session_ended({old_key, keys[3]}, args[6]) then
 			return -1
 		end

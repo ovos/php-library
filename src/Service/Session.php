@@ -319,9 +319,10 @@ class Session extends Service
 	 * destroy() gives it a new one. When the session store cannot be
 	 * reached or the move fails, it throws: the request keeps its id and no
 	 * cookie is sent. The move is the last thing that can fail: once it
-	 * has run, the new id is the request's and its cookie is sent. A call
-	 * whose reply was lost may have run all the same: the old id is ended
-	 * then, and the browser keeps it
+	 * has run, the new id is the request's and its cookie is sent. A move
+	 * whose reply was lost is asked again, and answers a second try as it
+	 * answered the first; only when no try got a reply may it have run all
+	 * the same: the old id is ended then, and the browser keeps it
 	 *
 	 * @throws Exception (json) when the id could not be changed
 	 * @see https://www.php.net/session_regenerate_id
