@@ -1570,7 +1570,8 @@ abstract class KeyValue
 		$waitMs = $waitJitterMs = $lockTtlMs;
 		while($held !== [] && $attempt < $memoLock->getQueueWaitAttempts())
 		{
-			if($memoLock->waitForAny($held, $waitJitterMs) === false)
+			$heard = false;
+			if($memoLock->waitForAny($held, $waitJitterMs, $heard) === false)
 			{
 				// shorten the wait on the next attempt, with jitter (0-50%)
 				$waitMs/= 2;
@@ -1601,7 +1602,12 @@ abstract class KeyValue
 				}
 				$held = array_values(array_diff($held, array_keys($values)));
 			}
-			$attempt++;
+			// a round that saw a lock go is free, as in MemoLock\Redis::lockAndQueue(); one that
+			// found no lock held is not: nothing is left to wait for
+			if($heard === false)
+			{
+				$attempt++;
+			}
 		}
 		if($held === [])
 		{

@@ -233,8 +233,11 @@ class Apcu extends MemoLock
 	public function waitForAny(
 		array $ids,
 		float|int $waitMs,
+		?bool &$heard = null,
 	): bool
 	{
+		// polled: every round counts
+		$heard = false;
 		$deadline = microtime(true) + $waitMs / 1000;
 		do
 		{

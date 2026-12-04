@@ -31,6 +31,7 @@ use function array_key_exists;
 use function array_keys;
 use function array_values;
 use function is_array;
+use function is_int;
 use function sprintf;
 
 use const PHP_EOL;
@@ -260,14 +261,18 @@ class Redis extends MemoLock
 	/**
 	 * Waits for a release of any lock of $ids another process holds (see
 	 * MemoLock::waitForAny()): their PTTLs first - a lock gone needs no wait -
-	 * then one wait on all of their channels (see awaitRelease())
+	 * then one wait on all of their channels (see awaitRelease()). $heard is
+	 * true only when that wait saw a lock go
 	 */
 	#[Override]
 	public function waitForAny(
 		array $ids,
 		float|int $waitMs,
+		?bool &$heard = null,
 	): bool
 	{
+		$heard = false;
+		
 		if($ids === []
 			|| ($client = $this->getClient()) === null
 			|| $this->getQueueClient() === null)
@@ -309,7 +314,9 @@ class Redis extends MemoLock
 			return true;
 		}
 		
-		return $this->awaitRelease($held, $waitMs);
+		$heard = $this->awaitRelease($held, $waitMs);
+		
+		return $heard;
 	}
 	
 	/**
@@ -503,7 +510,8 @@ class Redis extends MemoLock
 		
 		// lock was not acquired, wait for a publication result from another request
 		$waitTimeMs = $waitTimeJitterMs = $queueLockTtlMs;
-		for($attempt = 0; $attempt < $this->queueWaitAttempts; $attempt++)
+		$attempt = 0;
+		while($attempt < $this->queueWaitAttempts)
 		{
 			$remainingMs = 0;
 			try
@@ -546,10 +554,12 @@ class Redis extends MemoLock
 				return $result;
 			}
 			
+			$lockExists = null;
 			try
 			{
 				// check if the lock still exists
-				if($this->functions->sendOrClose($client, static fn(): mixed => $client->exists($lockKey)) === 0)
+				$lockExists = $this->functions->sendOrClose($client, static fn(): mixed => $client->exists($lockKey));
+				if($lockExists === 0)
 				{
 					// try to acquire a distributed lock
 					$lockAcquired = $this->functions->sendOrClose($client, static fn(): mixed => $client->set($lockKey, $lockValue, [
@@ -582,6 +592,17 @@ class Redis extends MemoLock
 				return $this->invoker->invoke($resolver);
 			}
 			// if the lock still exists, or we failed to acquire it, loop to wait again
+			
+			// Only a round without news spends an attempt: the wait ran its whole time with the lock
+			// held, or Redis could not say. A round that saw the lock gone and lost it to another
+			// waiter waited for nothing: it is free, and each such round means a holder finished, so
+			// a queue longer than the attempts is served in turn and nobody runs beside a holder
+			$lockGone = $success === true
+				|| $remainingMs === -2;
+			if($lockGone === false || is_int($lockExists) === false)
+			{
+				$attempt++;
+			}
 		}
 		
 		$this->debug('queue, timeout & returning value: ' . $id);

@@ -39,6 +39,18 @@ trait TraitQueueRules
 	}
 	
 	/**
+	 * RULE: the section stays a mutex with more waiters than the lock has wait attempts - every
+	 * release wakes them all and one takes the lock; the others lost a race, not an attempt, so
+	 * none of them gives up and runs beside a holder
+	 */
+	public function aLockOnlySectionHoldsWithMoreWaitersThanAttempts(): bool
+	{
+		$attempts = $this->store->getMemoLock()->getQueueWaitAttempts();
+		
+		return $this->sectionRunsOneAtATime(QueueClient::MODE_SECTION, $attempts + 2);
+	}
+	
+	/**
 	 * RULE: the same through MemoLock alone, with no fetcher
 	 */
 	public function aStandaloneLockOnlySectionRunsOneAtATime(): bool
@@ -89,15 +101,16 @@ trait TraitQueueRules
 	 */
 	protected function sectionRunsOneAtATime(
 		string $mode,
+		int $clients = self::CLIENTS,
 	): bool
 	{
 		$client = $this->store->getClient();
 		
 		try
 		{
-			$this->runClients($mode);
+			$this->runClients($mode, $clients);
 			
-			return (int)$client->get($this->queueKey(QueueClient::KEY_SECTION_RUNS)) === self::CLIENTS
+			return (int)$client->get($this->queueKey(QueueClient::KEY_SECTION_RUNS)) === $clients
 				&& (int)$client->get($this->queueKey(QueueClient::KEY_SECTION_OVERLAPS)) === 0;
 		}
 		finally
@@ -107,11 +120,12 @@ trait TraitQueueRules
 	}
 	
 	/**
-	 * Runs CLIENTS processes of the client script in the given mode
+	 * Runs $clients processes of the client script in the given mode
 	 * (QueueClient::MODE_*) and waits for all of them
 	 */
 	protected function runClients(
 		string $mode,
+		int $clients = self::CLIENTS,
 	): void
 	{
 		$phpBinary = $this->config->getPath(['cli', 'executable']) ?? 'php';
@@ -121,7 +135,7 @@ trait TraitQueueRules
 			$this->clientScript(),
 			KeyValue::GROUP_TESTS,
 			$mode,
-		), self::CLIENTS);
+		), $clients);
 	}
 	
 	/**

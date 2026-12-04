@@ -74,6 +74,12 @@ process still holds it (its holder, or one that took it over meanwhile),
 waits on for what is left of the same time - a stray `PUBLISH` neither
 ends the wait nor lets a cache waiter compute. A crashed holder never
 publishes, so no wait runs much past the TTL the lock had at the last look.
+A waiter has `wait_attempts` attempts, and only a wait without news spends
+one: it ran its whole time with the lock held, or Redis could not say. A wait
+that saw the lock go, after which another waiter took it first, spends none:
+each of those means a holder finished, so a queue longer than `wait_attempts`
+is served in turn and no waiter gives up beside a holder that is still at
+work. A lock nobody releases still ends after `wait_attempts` waits.
 After every wait the queue connection is closed, so a connection that may
 hold an unread reply is never used again; the next wait of the same process
 connects anew (a TCP connect and a `SELECT`). Besides the `PTTL` that finds
@@ -252,8 +258,9 @@ finally
 
 The lock is a lease, not a hard mutex. A holder that outlives `lock_ttl_ms`
 without `renewLock()` loses it to the next worker, and a waiter that has
-waited `wait_attempts` rounds without winning the lock runs anyway - a crashed
-holder must never block everybody. Size both for the section (see *How to
+waited `wait_attempts` whole rounds while the lock stayed held runs anyway (a
+round lost to another waiter is not counted) - a crashed holder must never
+block everybody. Size both for the section (see *How to
 choose the lock TTL*).
 
 ### Take the lock only when it is free (`tryLock()`)
@@ -312,7 +319,9 @@ $cache->setQueueEnabled($wasEnabled);
   waiters, in one round trip where it can.
 
 The batch waits as `lockAndQueue()` does (`wait_attempts` rounds, halving,
-jitter) and then computes what the wait did not bring itself.
+jitter; a round that saw one of its locks go is not counted, `waitForAny()`
+says so in its third argument, `$heard`) and then computes what the wait did
+not bring itself.
 
 ## Standalone MemoLock (without cache stores)
 

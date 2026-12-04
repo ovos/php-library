@@ -10,6 +10,7 @@ use Ovos\Cache\Store\KeyValue\Redis as KeyValueRedis;
 use Ovos\Cache\Store\KeyValue\TagIndex;
 use Ovos\Test;
 use Ovos\Test\Internal;
+use Ovos\Test\Cache\Store\MemoLock\Woken;
 use Ovos\Test\Cache\Store\TraitBatch;
 use Ovos\Test\Cache\Store\TraitInvalidationGuard;
 use Ovos\Test\Cache\Store\TraitStaleWhileRevalidate;
@@ -28,6 +29,7 @@ use function array_diff;
 use function array_values;
 use function bin2hex;
 use function in_array;
+use function microtime;
 use function preg_match;
 use function random_bytes;
 
@@ -436,6 +438,45 @@ class Redis extends Test
 	{
 		$this->store->getConnection()
 			->disconnect();
+	}
+	
+	/**
+	 * RULE: a batch that sees a lock go without getting its key (another process took the lock
+	 * first) waits on, however often: the key is computed once its lock is gone, not beside a
+	 * holder
+	 */
+	public function aBatchThatLosesALockToAnotherWaitsOn(): bool
+	{
+		$store = $this->staleStore();
+		$holder = $this->staleStore();
+		[$key] = $keys = $this->batchKeys('woken', 1);
+		$id = $this->staleId($holder, $key);
+		$woken = (fn(): Woken => $this->memoLock = new Woken(
+			$this->connection,
+			$this->queueConnection,
+			$this->prefixer->getPrefix(),
+			$this->config,
+			$this,
+		))->call($store);
+		// held by another process for 300ms, never released
+		$held = $holder->getMemoLock()->tryLock($id, 300);
+		$started = microtime(true);
+		$computedAfter = null;
+		
+		$resolver = function(KeyValueRedis $store, array $keys) use ($started, &$computedAfter): array
+		{
+			$computedAfter = microtime(true) - $started;
+			
+			return [$keys[0] => 'computed'];
+		};
+		$values = $store->getMany($keys, $resolver, 60);
+		$holder->getMemoLock()->releaseActiveLock($id);
+		$this->batchDelete($keys);
+		
+		return $held === true
+			&& $values === ['computed']
+			&& $woken->wakes === Woken::WAKES
+			&& $computedAfter >= 0.25;
 	}
 	
 	/**

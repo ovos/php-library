@@ -11,6 +11,7 @@ use Ovos\Service\Cache\Persistent;
 use Ovos\Test;
 use Ovos\Test\Internal;
 use Ovos\Test\Parallel;
+use Ovos\Test\Cache\Store\MemoLock\Woken;
 use Ovos\Test\Cache\Store\TraitRedis;
 use Closure;
 use ErrorException;
@@ -199,6 +200,80 @@ class Redis extends Test
 			// a lock the check left held goes, in this process and on the server
 			$this->memoLock->releaseActiveLock(self::KEY_ITEM);
 			$this->memoLock->getClient()->del($lockKey);
+		}
+	}
+	
+	/**
+	 * RULE: a waiter that sees the lock go and finds another waiter holding it lost a race,
+	 * not an attempt, however often: it computes once the lock is free, not beside a holder
+	 */
+	public function aWaiterThatLosesTheLockToAnotherSpendsNoAttempt(): bool
+	{
+		$lockKey = $this->memoLock
+			->getPrefixer()
+			->prefix(RedisMemoLock::TYPE_LOCK, self::KEY_ITEM);
+		$client = $this->memoLock->getClient();
+		$memoLock = $this->wokenLock();
+		
+		try
+		{
+			// a lock held by another process, gone after 300ms
+			$client->set($lockKey, 'foreign', ['PX' => 300]);
+			
+			$heldWhenComputed = null;
+			$result = $memoLock->lockAndQueue(self::KEY_ITEM,
+				fetcher: fn() => null,
+				resolver: function() use ($client, $lockKey, &$heldWhenComputed)
+				{
+					$heldWhenComputed = $client->get($lockKey) === 'foreign';
+					
+					return 'ok';
+				},
+				queue: true,
+				queueLockTtlMs: 300,
+			);
+			
+			return $result === 'ok'
+				&& $memoLock->wakes === Woken::WAKES
+				&& $heldWhenComputed === false;
+		}
+		finally
+		{
+			$memoLock->releaseActiveLock(self::KEY_ITEM);
+			$client->del($lockKey);
+		}
+	}
+	
+	/**
+	 * RULE: a wait for any of several locks says whether it saw a lock go - not when it ran
+	 * out, and not when no lock was held
+	 */
+	public function aWaitForAnySaysWhetherItSawALockGo(): bool
+	{
+		$lockKey = $this->memoLock
+			->getPrefixer()
+			->prefix(RedisMemoLock::TYPE_LOCK, self::KEY_ITEM);
+		$client = $this->memoLock->getClient();
+		
+		try
+		{
+			$heardFree = true;
+			$free = $this->memoLock->waitForAny([self::KEY_ITEM], 100, $heardFree);
+			
+			$client->set($lockKey, 'foreign', ['PX' => 30000]);
+			$heardHeld = true;
+			$held = $this->memoLock->waitForAny([self::KEY_ITEM], 100, $heardHeld);
+			
+			$heardWoken = false;
+			$woken = $this->wokenLock()->waitForAny([self::KEY_ITEM], 100, $heardWoken);
+			
+			return $free === true && $heardFree === false
+				&& $held === false && $heardHeld === false
+				&& $woken === true && $heardWoken === true;
+		}
+		finally
+		{
+			$client->del($lockKey);
 		}
 	}
 	
@@ -609,6 +684,26 @@ class Redis extends Test
 		$memoLock->beforeWait = $beforeWait;
 		
 		return $memoLock;
+	}
+	
+	/**
+	 * A MemoLock on the test's configuration whose first waits say at once that a lock went,
+	 * more often than it has wait attempts
+	 */
+	protected function wokenLock(): Woken
+	{
+		$persistent = $this->container
+			->getClass(Persistent::class, parameters: [
+				'config' => $this->cacheConfig,
+			]);
+		
+		return new Woken(
+			$persistent->getConnection(),
+			$persistent->getQueueConnection(),
+			$this->cacheConfig->prefix,
+			$this->cacheConfig->persistent,
+			$this,
+		);
 	}
 	
 	/**

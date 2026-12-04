@@ -203,13 +203,16 @@ abstract class MemoLock
 	 * Waits until a lock of $ids that another process holds is released, at
 	 * most $waitMs - and never much longer than such a lock can live (a
 	 * crashed holder never publishes). Whether one was released, or none is
-	 * held any more
+	 * held any more. $heard: whether the wait saw a lock go that was held
+	 * when it began - such a round the caller does not count as an attempt;
+	 * false where no lock was held, the time ran out, or the locks are polled
 	 *
 	 * @param list<string> $ids
 	 */
 	abstract public function waitForAny(
 		array $ids,
 		float|int $waitMs,
+		?bool &$heard = null,
 	): bool;
 	
 	/**
