@@ -135,6 +135,17 @@ class Redis extends MemoLock
 			. hash('sha256', $this->prefixer->prefix(static::TYPE_CHANNEL, $id));
 	}
 	
+	/**
+	 * How the debug log names a lock: its id here; a subclass whose ids carry
+	 * what must not be written to a file names the lock another way
+	 */
+	protected function describe(
+		string $id,
+	): string
+	{
+		return $id;
+	}
+	
 	#[Override]
 	public function getQueueLockTtlMs(): int
 	{
@@ -457,7 +468,7 @@ class Redis extends MemoLock
 		$lockValue = bin2hex(random_bytes(16));
 		$queueLockTtlMs = $queueLockTtlMs ?? $this->queueLockTtlMs;
 		
-		$this->debug('queue: ' . $id);
+		$this->debug('queue: ' . $this->describe($id));
 		
 		// try to acquire a distributed lock; a Redis failure here must not
 		// break the host application - degrade to resolving the value directly
@@ -489,7 +500,7 @@ class Redis extends MemoLock
 		
 		if($lockAcquired)
 		{
-			$this->debug('lock acquired: ' . $id);
+			$this->debug('lock acquired: ' . $this->describe($id));
 			
 			// lock acquired, store it internally for releaseActiveLock()
 			return $this->lockAcquired(
@@ -569,7 +580,7 @@ class Redis extends MemoLock
 					
 					if($lockAcquired)
 					{
-						$this->debug('timeout & lock acquired: ' . $id);
+						$this->debug('timeout & lock acquired: ' . $this->describe($id));
 						
 						// lock acquired, store it internally for releaseActiveLock()
 						return $this->lockAcquired(
@@ -582,7 +593,7 @@ class Redis extends MemoLock
 				}
 				else
 				{
-					$this->debug('lock still exists for: ' . $id);
+					$this->debug('lock still exists for: ' . $this->describe($id));
 				}
 			}
 			catch(RedisException|RedisClusterException $exception)
@@ -605,7 +616,7 @@ class Redis extends MemoLock
 			}
 		}
 		
-		$this->debug('queue, timeout & returning value: ' . $id);
+		$this->debug('queue, timeout & returning value: ' . $this->describe($id));
 		
 		// we tried, time to fetch the data ourselves
 		// even if we timed out, we proceed as if we acquired the lock,
@@ -839,7 +850,7 @@ class Redis extends MemoLock
 				break;
 			}
 			
-			$this->debug('wait for release: ' . $id);
+			$this->debug('wait for release: ' . $this->describe($id));
 			
 			// true: the wait saw the lock gone, or could not look at it
 			if($this->awaitRelease([$channelName => $lockKey], $waitTimeJitterMs) === true)
@@ -854,7 +865,7 @@ class Redis extends MemoLock
 				+ random_int(0, (int)($waitTimeMs * 0.5));
 		}
 		
-		$this->debug('wait for release timed out: ' . $id, timeout: true);
+		$this->debug('wait for release timed out: ' . $this->describe($id), timeout: true);
 		
 		return false;
 	}
@@ -869,7 +880,7 @@ class Redis extends MemoLock
 		string $id,
 	): bool
 	{
-		$this->debug('release lock: ' . $id, true);
+		$this->debug('release lock: ' . $this->describe($id), true);
 		
 		if(array_key_exists($id, $this->queueLocks) === false)
 		{
@@ -912,8 +923,8 @@ class Redis extends MemoLock
 		
 		$this->debug(
 			$released
-				? 'lock released: ' . $id
-				: 'lock release failed: ' . $id
+				? 'lock released: ' . $this->describe($id)
+				: 'lock release failed: ' . $this->describe($id)
 		);
 		
 		return $released;
@@ -971,7 +982,7 @@ class Redis extends MemoLock
 	{
 		unset($this->queueLocks[$id]);
 		
-		$this->debug('lock released with the write: ' . $id);
+		$this->debug('lock released with the write: ' . $this->describe($id));
 	}
 	
 	/**

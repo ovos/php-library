@@ -17,6 +17,8 @@ use Ovos\Test\Parallel;
 use Override;
 use Redis as RedisClient;
 use RedisException;
+use ReflectionMethod;
+use SensitiveParameter;
 use Throwable;
 
 use function array_chunk;
@@ -26,6 +28,7 @@ use function base64_encode;
 use function bin2hex;
 use function count;
 use function escapeshellarg;
+use function in_array;
 use function ini_get;
 use function ini_set;
 use function random_bytes;
@@ -911,6 +914,39 @@ class SessionFlush extends Test
 			&& $this->option('auth=p%26ss%3D', 'auth') === 'p&ss='
 			&& $this->entries('tcp://h.example:6379?prefix=A:') !== null
 			&& $this->option('prefix=A:', 'auth') === null;
+	}
+	
+	/**
+	 * RULE: every parameter that holds a save path, one of its entries or
+	 * the options read from it - a password among them - is sensitive: a
+	 * stack trace shows it as such, never its text. The other parameters are
+	 * not.
+	 * Falsify: drop #[\SensitiveParameter] from savePathEntry().
+	 */
+	public function theSavePathsPasswordStaysOutOfTraces(): bool
+	{
+		$sensitive = [
+			'savePathEntries' => ['savePath'],
+			'savePathEntry' => ['item'],
+			'savePathAddress' => ['base', 'item'],
+			'flushSavePathEntry' => ['entry'],
+		];
+		
+		foreach($sensitive as $method => $names)
+		{
+			$parameters = (new ReflectionMethod(SessionService::class, $method))
+				->getParameters();
+			foreach($parameters as $parameter)
+			{
+				$marked = $parameter->getAttributes(SensitiveParameter::class) !== [];
+				if($marked !== in_array($parameter->getName(), $names, true))
+				{
+					return false;
+				}
+			}
+		}
+		
+		return true;
 	}
 	
 	/**

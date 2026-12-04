@@ -91,10 +91,15 @@ use const JSON_UNESCAPED_UNICODE;
  *
  * A write the retired mark refuses is dropped and answered as such: false
  * from set(), remove(), increment() and append(), -1 from rename() and
- * copy(). Reads do not check the mark. A write that cannot be done as asked
- * throws and changes nothing: a list with entries in the way of its path,
- * a value nested deeper than RedisJSON keeps, an increment out of range or
- * by an infinite number, an error reply, a call that reached no server.
+ * copy(). A read on a marked id reads nothing and sets its $ended. A caller
+ * that has seen the id's document says so ($seen): for it a document that
+ * is gone means the id was ended, also once the mark has expired - its
+ * writes are dropped the same way and create nothing, its reads set
+ * $ended. Without $seen a missing document is a new session, created by
+ * the first write. A write that cannot be done as asked throws and changes
+ * nothing: a list with entries in the way of its path, a value nested
+ * deeper than RedisJSON keeps, an increment out of range or by an infinite
+ * number, an error reply, a call that reached no server.
  *
  * Values are stored as JSON (see normalize()): an object only as a
  * Storable's fields, a date or an enum case, each in a map that names its
@@ -149,6 +154,12 @@ class Store
 	 * retired mark, 1 and up the foreign value locks
 	 */
 	public const string LOCKED = '__locked__:';
+	
+	/**
+	 * The reply of a read on an ended id: the mark exists, or the document
+	 * the caller has seen is gone
+	 */
+	protected const string ENDED = '__ended__';
 	
 	/**
 	 * The reply marker of a write a list with entries is in the way of,
@@ -258,14 +269,17 @@ class Store
 			$prefix,
 		);
 		
+		// the keys name the session id and the arguments hold the values: the
+		// slow log keeps the function and its time only
 		$this->functions = new Functions(
 			static::LIBRARIES,
 			$connection,
 			$prefix,
 		);
+		$this->functions->setSlowLogArguments(false);
 		
 		$lock = $config?->offsetGet('lock');
-		$this->memoLock = new MemoLock(
+		$this->memoLock = new Lock(
 			$connection,
 			$queueConnection,
 			$prefix,
@@ -325,53 +339,68 @@ class Store
 	 * Reads the value at a nested path - only this value travels over
 	 * the wire; when the value is locked by a lock this store does not
 	 * hold, waits for the lock holder to write (or the lock to expire)
-	 * before reading
+	 * before reading. On an ended id (see the class) nothing is read and
+	 * $ended turns true
 	 */
 	public function get(
 		string $sessionId,
 		array $path,
+		bool $seen = false,
+		?bool &$ended = null,
 	): mixed
 	{
 		$path = static::segments($path);
 		
 		// one round trip: the hierarchical lock checks ride with the read
-		return $this->decode(
-			$this->fetch($sessionId, [$path], $this->lockScope($sessionId, $path))[0], $path);
+		$matches = $this->fetch($sessionId, [$path], $this->lockScope($sessionId, $path), $seen, $ended);
+		
+		return $this->decode($matches[0], $path);
 	}
 	
 	/**
 	 * Reads the value at a path without the lock check (used under an
-	 * already-held lock and after a check)
+	 * already-held lock and after a check); an ended id as get() reads it
 	 */
 	public function read(
 		string $sessionId,
 		array $path,
+		bool $seen = false,
+		?bool &$ended = null,
 	): mixed
 	{
 		$path = static::segments($path);
 		
 		return $this->decode(
-			$this->fetch($sessionId, [$path], [])[0], $path);
+			$this->fetch($sessionId, [$path], [], $seen, $ended)[0], $path);
 	}
 	
 	/**
 	 * The JSON.TYPE of the value at a nested path ("object", "array",
 	 * "string", "integer", "number", "boolean" or "null"), null when there
-	 * is no value; the lock checks ride with it as with get()
+	 * is no value; the lock checks ride with it as with get(), and so does
+	 * the check for an ended id
 	 */
 	public function type(
 		string $sessionId,
 		array $path,
+		bool $seen = false,
+		?bool &$ended = null,
 	): ?string
 	{
 		$path = static::segments($path);
 		
 		$type = $this->checkedCall('session_type', $sessionId, $this->lockScope($sessionId, $path),
-			[$this->encodePath($path)]);
+			[$this->encodePath($path), $this->flag($seen)]);
 		
-		return is_string($type) === true && $type !== ''
-			? $type
-			: null;
+		$ended = $type === self::ENDED;
+		if($ended === true
+			|| is_string($type) === false
+			|| $type === '')
+		{
+			return null;
+		}
+		
+		return $type;
 	}
 	
 	/**
@@ -379,7 +408,7 @@ class Store
 	 * paths checked alongside; the values are returned keyed by the
 	 * dot-joined path. Read once no path is covered by another request's
 	 * lock, or once the wait budget of a single get() is used up - one
-	 * budget for the call, not one per path
+	 * budget for the call, not one per path. An ended id as get() reads it
 	 *
 	 * @throws Exception when two different paths would share a key (a
 	 *         segment with a dot in it), before anything is read
@@ -387,8 +416,11 @@ class Store
 	public function getMany(
 		string $sessionId,
 		array $paths,
+		bool $seen = false,
+		?bool &$ended = null,
 	): array
 	{
+		$ended = false;
 		if($paths === [])
 		{
 			return [];
@@ -420,7 +452,8 @@ class Store
 			}
 		}
 		
-		$matches = $this->fetch($sessionId, array_values($keyed), array_values($lockIds), untilFree: true);
+		$matches = $this->fetch($sessionId, array_values($keyed), array_values($lockIds), $seen, $ended,
+			untilFree: true);
 		
 		$values = [];
 		foreach(array_keys($keyed) as $index => $key)
@@ -433,20 +466,26 @@ class Store
 	
 	/**
 	 * Whether there is a value at a nested path; the lock checks do not
-	 * apply
+	 * apply, the check for an ended id does (see get())
 	 */
 	public function has(
 		string $sessionId,
 		array $path,
+		bool $seen = false,
+		?bool &$ended = null,
 	): bool
 	{
 		$type = $this->functions->call('session_type',
-			[$this->key($sessionId)],
-			[$this->encodePath(static::segments($path))],
+			[$this->key($sessionId), $this->retiredKey($sessionId)],
+			[$this->encodePath(static::segments($path)), $this->flag($seen)],
 			readOnly: true,
 		);
 		
-		return is_string($type) === true && $type !== '';
+		$ended = $type === self::ENDED;
+		
+		return is_string($type) === true
+			&& $type !== ''
+			&& $ended === false;
 	}
 	
 	/**
@@ -454,14 +493,18 @@ class Store
 	 * intention to modify it: parallel readers of this value wait until
 	 * the lock is released (release(), releaseAll()) or expires. A lock
 	 * this store could not take is not held: the value is read all the
-	 * same, and a write to it waits for the holder as any other
+	 * same, and a write to it waits for the holder as any other. An ended id
+	 * as get() reads it; the lock is taken all the same
 	 */
 	public function lock(
 		string $sessionId,
 		array $path,
+		bool $seen = false,
+		?bool &$ended = null,
 	): mixed
 	{
 		$path = static::segments($path);
+		$ended = false;
 		
 		// a lock anywhere above this value covers it: wait for foreign
 		// ancestor locks first (best-effort - the check and the acquisition
@@ -473,7 +516,10 @@ class Store
 		return $this->memoLock->lockAndQueue($lockId,
 			// never resolved by waiting - we want to end up holding the lock
 			fetcher: static fn(): mixed => null,
-			resolver: fn(): mixed => $this->readHeld($sessionId, $path, $lockId),
+			resolver: function() use ($sessionId, $path, $lockId, $seen, &$ended): mixed
+			{
+				return $this->readHeld($sessionId, $path, $lockId, $seen, $ended);
+			},
 		);
 	}
 	
@@ -518,9 +564,9 @@ class Store
 	 * locked by a lock this store does not hold is only written after that
 	 * lock's release (checked atomically with the write on the Lua side).
 	 * A lock this store holds on the path stays held. False when the id is
-	 * ended and the write was dropped. The root is always a map: an empty
-	 * value writes the empty map. $beforeSend runs once the value is
-	 * encoded, right before the write is sent
+	 * ended and the write was dropped (see the class, $seen among it). The
+	 * root is always a map: an empty value writes the empty map. $beforeSend
+	 * runs once the value is encoded, right before the write is sent
 	 *
 	 * @throws Exception for a root that is no map, a value the session
 	 *         cannot store (see normalize()) - both before anything is sent -
@@ -533,6 +579,7 @@ class Store
 		array $path,
 		mixed $value,
 		?Closure $beforeSend = null,
+		bool $seen = false,
 	): bool
 	{
 		$path = static::segments($path);
@@ -551,6 +598,7 @@ class Store
 			time(),
 			$encoded,
 			$this->encodePath($path),
+			$this->flag($seen),
 		]);
 		
 		return $this->ended($result) === false;
@@ -559,11 +607,12 @@ class Store
 	/**
 	 * Deletes the value at a nested path, never creating the document; a
 	 * foreign lock is honored the way set() honors it. False when the id is
-	 * ended and nothing was deleted
+	 * ended (as set() takes it) and nothing was deleted
 	 */
 	public function remove(
 		string $sessionId,
 		array $path,
+		bool $seen = false,
 	): bool
 	{
 		$path = static::segments($path);
@@ -571,6 +620,7 @@ class Store
 		$result = $this->write('session_remove', $sessionId, $path, [
 			$this->lifetime * 1000,
 			$this->encodePath($path),
+			$this->flag($seen),
 		]);
 		
 		return $this->ended($result) === false;
@@ -579,8 +629,8 @@ class Store
 	/**
 	 * Atomically increments a numeric value (creating it when missing); a
 	 * foreign lock is honored the way set() honors it. Returns the new
-	 * value, false when the id is ended and the write was dropped, null when
-	 * the reply holds no value
+	 * value, false when the id is ended (as set() takes it) and the write was
+	 * dropped, null when the reply holds no value
 	 *
 	 * @throws Exception for an infinite or undefined $by, an increment past
 	 *         the range of numbers (the value stays), and what set() throws
@@ -590,6 +640,7 @@ class Store
 		string $sessionId,
 		array $path,
 		int|float $by = 1,
+		bool $seen = false,
 	): int|float|false|null
 	{
 		$path = static::segments($path);
@@ -615,6 +666,7 @@ class Store
 			time(),
 			$by,
 			$this->encodePath($path),
+			$this->flag($seen),
 		]);
 		
 		if($this->ended($result) === true)
@@ -635,8 +687,8 @@ class Store
 	 * the array (and missing parents) when necessary; with a limit the
 	 * array keeps only its last "limit" entries; a foreign lock is honored
 	 * the way set() honors it. Returns the resulting array length, false
-	 * when the id is ended and the write was dropped, null when the reply
-	 * holds no length. $beforeSend runs as set() runs it
+	 * when the id is ended (as set() takes it) and the write was dropped,
+	 * null when the reply holds no length. $beforeSend runs as set() runs it
 	 *
 	 * @throws Exception for what set() throws for its path and value
 	 */
@@ -646,6 +698,7 @@ class Store
 		mixed $value,
 		int $limit = 0,
 		?Closure $beforeSend = null,
+		bool $seen = false,
 	): int|false|null
 	{
 		$path = static::segments($path);
@@ -670,6 +723,7 @@ class Store
 			$limit,
 			$encoded,
 			$this->encodePath($path),
+			$this->flag($seen),
 		]);
 		
 		if($this->ended($length) === true)
@@ -688,7 +742,8 @@ class Store
 	 * activity sorted set given, the same step takes the old id out of it
 	 * and stamps the new id of a moved document in. Returns 1 when a
 	 * document moved, 0 when there was none and -1 when the old id was
-	 * already ended (its mark exists): then nothing moves
+	 * already ended (its mark exists, or the document the caller has seen is
+	 * gone): then nothing moves and nothing is marked
 	 *
 	 * @throws Exception when the call failed, also without a connection:
 	 *         the id may not have changed
@@ -697,16 +752,24 @@ class Store
 		string $sessionId,
 		string $newSessionId,
 		?string $activityKey = null,
+		bool $seen = false,
 	): int
 	{
 		$keys = [$this->key($sessionId), $this->key($newSessionId), $this->retiredKey($sessionId)];
-		$args = [$this->lifetime * 1000, self::RETIRED_SECONDS * 1000, $newSessionId];
 		if($activityKey !== null)
 		{
 			$keys[] = $activityKey;
-			$args[] = time();
-			$args[] = $sessionId;
 		}
+		
+		// the time and the old id serve the activity set only
+		$args = [
+			$this->lifetime * 1000,
+			self::RETIRED_SECONDS * 1000,
+			$newSessionId,
+			time(),
+			$sessionId,
+			$this->flag($seen),
+		];
 		
 		return $this->moved($this->functions->call('session_rename', $keys, $args));
 	}
@@ -715,7 +778,7 @@ class Store
 	 * Copies the document to a new session id and leaves the old id
 	 * unmarked, the mark check and the copy in one atomic step; with an
 	 * activity sorted set given, the same step stamps the new id of a
-	 * copied document in. Returns what rename() returns
+	 * copied document in. Returns what rename() returns, $seen read as there
 	 *
 	 * @throws Exception when the call failed, also without a connection
 	 */
@@ -723,16 +786,22 @@ class Store
 		string $sessionId,
 		string $newSessionId,
 		?string $activityKey = null,
+		bool $seen = false,
 	): int
 	{
 		$keys = [$this->key($sessionId), $this->key($newSessionId), $this->retiredKey($sessionId)];
-		$args = [$this->lifetime * 1000];
 		if($activityKey !== null)
 		{
 			$keys[] = $activityKey;
-			$args[] = time();
-			$args[] = $newSessionId;
 		}
+		
+		// the time and the new id serve the activity set only
+		$args = [
+			$this->lifetime * 1000,
+			time(),
+			$newSessionId,
+			$this->flag($seen),
+		];
 		
 		return $this->moved($this->functions->call('session_copy', $keys, $args));
 	}
@@ -785,8 +854,8 @@ class Store
 	/**
 	 * Slides the expiration of the session document in one call; with an
 	 * activity sorted set given, the same call stamps the id into it - only
-	 * while the document exists and the id is not ended, so an id with
-	 * nothing stored adds nothing and a late request cannot put an ended id
+	 * while the document exists and the id is not ended, so an id without a
+	 * document adds nothing and a late request cannot put an ended id
 	 * back - and with $trimBefore (unix time) drops the members not stamped
 	 * since. The commands the caller adds to the given pipeline follow in a
 	 * round trip of their own. Returns whether the document exists; false
@@ -928,7 +997,8 @@ class Store
 	 * Reads the paths in one call with the lock checks of $lockIds riding
 	 * along (see checkedCall(), and checkedCallUntilFree() with $untilFree).
 	 * The matches of each path, in order: empty for a path that holds no
-	 * value, and for every path without a connection
+	 * value, for every path of an ended id - $ended turns true then - and
+	 * for every path without a connection
 	 *
 	 * @param list<list<int|string>> $paths
 	 * @return list<array>
@@ -937,15 +1007,18 @@ class Store
 		string $sessionId,
 		array $paths,
 		array $lockIds,
+		bool $seen = false,
+		?bool &$ended = null,
 		bool $untilFree = false,
 	): array
 	{
-		$arguments = [count($paths), ...array_map($this->encodePath(...), $paths)];
+		$arguments = [count($paths), $this->flag($seen), ...array_map($this->encodePath(...), $paths)];
 		$reply = $untilFree === true
 			? $this->checkedCallUntilFree('session_get', $sessionId, $lockIds, $arguments)
 			: $this->checkedCall('session_get', $sessionId, $lockIds, $arguments);
 		
-		$matches = is_string($reply) === true
+		$ended = $reply === self::ENDED;
+		$matches = is_string($reply) === true && $ended === false
 			? json_decode($reply, true, flags: JSON_THROW_ON_ERROR)
 			: [];
 		
@@ -963,22 +1036,27 @@ class Store
 	 * store's: what its key holds must be the token MemoLock took it with.
 	 * Only then is it recorded as held. A lock MemoLock went ahead without
 	 * (its wait ran out, or Redis failed) is forgotten there too, so it
-	 * never counts as this request's, and a wait for it waits
+	 * never counts as this request's, and a wait for it waits. On an ended id
+	 * the lock is recorded the same way, nothing is read and $ended turns
+	 * true
 	 */
 	protected function readHeld(
 		string $sessionId,
 		array $path,
 		string $lockId,
+		bool $seen,
+		?bool &$ended,
 	): mixed
 	{
 		// MemoLock's record of the lock: the token of its release
 		$token = $this->memoLock->releaseCall($lockId)[2][0] ?? null;
 		
 		$reply = $this->functions->call('session_get_held',
-			[$this->key($sessionId), $this->lockKey($lockId)],
-			[$this->encodePath($path), $token ?? ''],
+			[$this->key($sessionId), $this->retiredKey($sessionId), $this->lockKey($lockId)],
+			[$this->encodePath($path), $token ?? '', $this->flag($seen)],
 			readOnly: true,
 		);
+		$ended = is_array($reply) === true && ($reply[1] ?? null) === self::ENDED;
 		
 		if($token !== null
 			&& is_array($reply) === true
@@ -992,7 +1070,12 @@ class Store
 			$this->memoLock->released($lockId);
 		}
 		
-		return $this->decode(is_array($reply) === true && is_string($reply[1] ?? null) === true
+		// the value read, unless the id was ended
+		$found = is_array($reply) === true
+			&& is_string($reply[1] ?? null) === true
+			&& $ended === false;
+		
+		return $this->decode($found === true
 			? json_decode($reply[1], true, flags: JSON_THROW_ON_ERROR)
 			: [], $path);
 	}
@@ -1037,10 +1120,11 @@ class Store
 	}
 	
 	/**
-	 * Calls a read function with the lock keys of $lockIds - the Lua side
-	 * answers a refusal for a lock another request holds; that lock is
-	 * awaited once and the function called again without the checks.
-	 * Returns the function's reply
+	 * Calls a read function with the id's retired mark and the lock keys of
+	 * $lockIds - the Lua side answers an ended id at once, and a refusal for
+	 * a lock another request holds; that lock is awaited once and the
+	 * function called again without the lock checks. Returns the function's
+	 * reply
 	 */
 	protected function checkedCall(
 		string $function,
@@ -1052,7 +1136,7 @@ class Store
 		[$lockKeys, $tokens] = $this->lockArguments($lockIds);
 		
 		$reply = $this->functions->call($function,
-			[$this->key($sessionId), ...$lockKeys],
+			[$this->key($sessionId), $this->retiredKey($sessionId), ...$lockKeys],
 			[...$arguments, ...$tokens],
 			readOnly: true,
 		);
@@ -1069,7 +1153,7 @@ class Store
 		$this->memoLock->waitForRelease($lockId);
 		
 		return $this->functions->call($function,
-			[$this->key($sessionId)],
+			[$this->key($sessionId), $this->retiredKey($sessionId)],
 			$arguments,
 			readOnly: true,
 		);
@@ -1081,7 +1165,7 @@ class Store
 	 * and the checks ride along again. The waits share the budget of a single
 	 * read (see MemoLock\Redis::waitForRelease()): wait_attempts of them, the
 	 * window halved after one that ran out. Once it is used up, the function
-	 * is called without the checks. Returns the function's reply
+	 * is called without the lock checks. Returns the function's reply
 	 */
 	protected function checkedCallUntilFree(
 		string $function,
@@ -1097,7 +1181,7 @@ class Store
 			[$lockKeys, $tokens] = $this->lockArguments($lockIds);
 			
 			$reply = $this->functions->call($function,
-				[$this->key($sessionId), ...$lockKeys],
+				[$this->key($sessionId), $this->retiredKey($sessionId), ...$lockKeys],
 				[...$arguments, ...$tokens],
 				readOnly: true,
 			);
@@ -1126,7 +1210,7 @@ class Store
 		}
 		
 		return $this->functions->call($function,
-			[$this->key($sessionId)],
+			[$this->key($sessionId), $this->retiredKey($sessionId)],
 			$arguments,
 			readOnly: true,
 		);
@@ -1135,9 +1219,9 @@ class Store
 	/**
 	 * Calls a write function with the id's retired mark and the path's
 	 * lock keys passed as extra KEYS, each lock's token this store holds as
-	 * extra ARGV - the Lua side refuses to write to a retired id or over a
+	 * extra ARGV - the Lua side refuses to write to an ended id or over a
 	 * value locked by another request (the check and the write are
-	 * atomic); a retired id drops the write, a lock is awaited once and the
+	 * atomic); an ended id drops the write, a lock is awaited once and the
 	 * write retried regardless of the locks: availability over strictness,
 	 * the lock TTL bounds the wait
 	 * Returns the function's reply, a refusal (see ended()) for a dropped
@@ -1155,7 +1239,7 @@ class Store
 		$lockIds = $this->lockScope($sessionId, $path);
 		[$lockKeys, $tokens] = $this->lockArguments($lockIds);
 		
-		// the mark first: a retired id is refused at 0 and never waits
+		// the mark first: an ended id is refused at 0 and never waits
 		$result = $this->written($path, $this->functions->call($function,
 			[$this->key($sessionId), $this->retiredKey($sessionId), ...$lockKeys],
 			[...$arguments, ...$tokens],
@@ -1172,8 +1256,8 @@ class Store
 		$this->forget($lockId);
 		$this->memoLock->waitForRelease($lockId);
 		
-		// the holder had its chance - only the mark still refuses, the
-		// id may have been retired during the wait
+		// the holder had its chance - only an ended id still refuses, the
+		// id may have been ended during the wait
 		return $this->written($path, $this->functions->call($function,
 			[$this->key($sessionId), $this->retiredKey($sessionId)],
 			$arguments,
@@ -1248,7 +1332,7 @@ class Store
 	
 	/**
 	 * Whether a write's reply is a refusal: write() only returns one when
-	 * the retired mark refused, so the id is ended and the write dropped
+	 * the id is ended (see the class), and the write was dropped
 	 */
 	protected function ended(
 		mixed $result,
@@ -1291,6 +1375,16 @@ class Store
 		}
 		
 		return (int)substr($result, strlen(self::LOCKED));
+	}
+	
+	/**
+	 * A flag as the session functions take it: '1' for true, '' for false
+	 */
+	protected function flag(
+		bool $value,
+	): string
+	{
+		return $value === true ? '1' : '';
 	}
 	
 	/**
@@ -2011,9 +2105,11 @@ class Store
 	
 	/**
 	 * The string a leaf's payload holds; null for a payload that is no
-	 * serialized string. Only such a payload is unserialized: unserialize()
-	 * builds an enum case even with no class allowed, loading its class, so
-	 * no other payload reaches it
+	 * serialized string. Only a payload that starts as a serialized string
+	 * reaches unserialize(), which reads that one string and stops (anything
+	 * after it makes the payload no value): unserialize() builds an enum case
+	 * even with no class allowed, loading its class, so no other payload
+	 * reaches it
 	 */
 	protected function leafString(
 		string $payload,

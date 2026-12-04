@@ -94,6 +94,12 @@ class Functions
 	protected bool $repeatNext = false;
 	
 	/**
+	 * Whether the connection's slow log writes a call's keys and arguments
+	 * beside its function and time (see setSlowLogArguments())
+	 */
+	protected bool $slowLogArguments = true;
+	
+	/**
 	 * When a typed read after a failed call last failed (hrtime, ns), by connection (see claimTypedRead())
 	 *
 	 * @var array<string, int>
@@ -110,6 +116,20 @@ class Functions
 		$this->connection = $connection;
 		
 		$this->functionsPrefix = static::createFunctionsPrefix($prefix);
+	}
+	
+	/**
+	 * Whether a slow call's keys and arguments go to the slow log; false for
+	 * a library whose keys or values must not be written to a file (a session
+	 * id, what a session holds): the log keeps the function and its time
+	 */
+	public function setSlowLogArguments(
+		bool $log,
+	): static
+	{
+		$this->slowLogArguments = $log;
+		
+		return $this;
 	}
 	
 	public function functionsPrefix(
@@ -726,12 +746,18 @@ class Functions
 			// FCALL - the reload-and-retry below keys off it
 			$client->clearLastError();
 			
+			// the slow log gets the keys and arguments only when it may write them
+			$send = static fn(): mixed => $call($functionName, $keys, $args);
+			[$loggedKeys, $loggedArgs] = $this->slowLogArguments === true
+				? [$keys, $args]
+				: [[], []];
+			
 			$result = $this->connection
 				->slowLog(
-					$call,
+					$send,
 					$functionName,
-					$keys,
-					$args,
+					$loggedKeys,
+					$loggedArgs,
 				);
 			
 			// self-heal: a function/library can vanish from a node mid-process (a server
@@ -747,10 +773,10 @@ class Functions
 				
 				$result = $this->connection
 					->slowLog(
-						$call,
+						$send,
 						$functionName,
-						$keys,
-						$args,
+						$loggedKeys,
+						$loggedArgs,
 					);
 			}
 			

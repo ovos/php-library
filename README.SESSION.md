@@ -55,7 +55,7 @@ Request C → get('basket.products')       → waits (Pub/Sub) only for THAT val
 | `<prefix>:<sid>` | RedisJSON document, sliding `PEXPIRE` = `session.lifetime` |
 | `<prefix>:<sid>:<path>:lock` | per-value MemoLock lock (only while held); the segments of `<path>` are joined with dots, a dot or a backslash inside a segment escaped with a backslash (`['a.b']` → `a\.b`), so two paths never share a lock |
 | `memolock:<sha256>` | Pub/Sub release channel (not a key): the SHA-256 of `<prefix>:<sid>:<path>:channel`, which keeps the session id and the path out of the channel's name; a listener who guesses them can still hash them and match the channel |
-| `<prefix>:<sid>:retired` | retired mark of a destroyed or renamed id, lives `RedisJson::RETIRED_SECONDS` (300 s); writes to the id are dropped while it exists; after a rename it holds the new id |
+| `<prefix>:<sid>:retired` | retired mark of a destroyed or renamed id, lives `RedisJson::RETIRED_SECONDS` (300 s); writes to the id are dropped and reads of it read nothing while it exists; after a rename it holds the new id |
 | `<prefix>:activity` | sorted set `sid → last activity` (active-user counting) |
 
 Session ids are 32 hex chars (`random_bytes(16)`); a well-formed cookie id
@@ -151,7 +151,8 @@ $session->get(['recent.views', 0]);                  // first list entry
 $session->set(['items', 2], $patched);               // existing element
 
 // on a map, an integer segment is the key of its digits - a PHP array
-// keyed by ids is stored as a map:
+// keyed by ids is stored as a map (unless they run 0, 1, 2... in order:
+// PHP takes that for a list, see "A basket"):
 $session->set('seen', [10 => 'a', 20 => 'b']);
 $session->get(['seen', 10]);                         // 'a'
 ```
@@ -218,10 +219,20 @@ $session->isRetired();      // json: another request ended this request's id
 
 Under `json`, `destroy()` and `regenerateId()` retire the old id for five
 minutes: a write that reaches it afterwards, from a request that was
-already running, is dropped, so the old session does not come back. A
-dropped `increment()` or `append()` returns `null`, and `update()` returns
-the new value without storing it. `regenerateId(false)` keeps the old id
-writable.
+already running, is dropped, so the old session does not come back, and
+a read reads nothing. A dropped `increment()` or `append()` returns
+`null`, and `update()` returns the new value without storing it.
+`regenerateId(false)` keeps the old id writable.
+
+A request that has seen its session's document - its first call found
+it, a read found a value in it, or a write of its own landed - takes a
+document that is gone for a session that ended, also after the five
+minutes: its writes are dropped, none of them creates the document
+again, and its reads read nothing. Only an id the request issued itself
+gets a new document: a new visitor's id with its first write, the new id
+of `regenerateId()`, the fresh id of `destroy()` or `startFresh()`. A
+request that removes the whole session itself (`remove('')`) starts it
+again with its next write.
 
 An id that holds nothing - no document and no mark - is ended without a
 mark: a cookie can name any id, and ending one must not leave a key
@@ -251,16 +262,19 @@ to the request that won. `destroy()` there would sign that request out.
 
 A request on an id that another request ended (one that was still running
 then, or a later one from a browser that still holds the id) is in this
-position until the mark expires; after that the id is an unused id again:
+position while the mark exists. A request that had seen the session's
+document stays in it after the mark has expired; for any other request
+the id is an unused id again then. In this position a request:
 
 - reads nothing: the data was deleted or moved to the new id;
 - has its writes dropped;
 - cannot take a new id: `regenerateId()` and `regenerateId(false)` return
   `false`, send no cookie and the request keeps the ended id, so it never
-  hands the browser a new session while the mark exists;
-- can ask: `isRetired()` turns `true` once a write was dropped or
-  `regenerateId()` was refused. It tells only what this request has met
-  and asks Redis nothing; under `php` it is always `false`;
+  hands the browser a new session for an ended one;
+- can ask: `isRetired()` turns `true` once a read read nothing or a write
+  was dropped because the id was ended, or `regenerateId()` was refused.
+  It tells only what this request has met and asks Redis nothing; under
+  `php` it is always `false`;
 - gets a fresh, empty, usable id only from `destroy()`, for example
   before an explicit login.
 
@@ -511,10 +525,15 @@ $session->remove('basket');
 ```
 
 A key such as `p42` reads better in Redis than a bare number, and it can
-never be taken for a list index. A map keyed by integers works too
-(`['basket', 'items', 42]` addresses the key `"42"` of a map), but a list
-of lines does not suit a basket: removing one entry moves the entries
-after it.
+never be taken for a list index. A map keyed by integers is a trap: PHP
+takes an array whose keys run 0, 1, 2... in order for a list, and the
+session stores such an array as a JSON list. `['basket', 'items', 0]`
+written by its path makes the key `"0"` of a map, but the map reads back
+as that list, and once it is written whole again - by
+`update('basket', ...)`, say - it is a list: from then on a write by an
+integer key below it, the next one included, throws an `Ovos\Exception`
+(a list with entries is in the way). A list of lines does not suit a
+basket either: removing one entry moves the entries after it.
 
 Lock at the level you replace. A lock on one line makes other requests
 wait for that line and for everything below it; a request that replaces
@@ -700,6 +719,7 @@ $signedIn = $session->index()?->count('@authenticated:{true}');
 | the memory limit (`OOM`), a read timeout | phpredis' `RedisException` |
 | a logout or an id change that could not be done | an exception, never a silent success |
 | a write to an id that another request ended | no exception: the write is dropped, `increment()` and `append()` return `null`, `isRetired()` turns `true` |
+| a read of an id that another request ended | no exception: the read reads nothing (`null`, `false` from `has()`), `isRetired()` turns `true` |
 
 ## Journey: timeline and navigation path
 
@@ -732,10 +752,12 @@ application throw like any other write.
 
 Every request that touches a session with a document stamps
 `<prefix>:activity` (in the same call as the TTL slide - no extra round
-trip). An id with nothing stored is not stamped, so a stream of requests
+trip). An id without a document is not stamped, so a stream of requests
 with new cookie ids adds nothing to the set: a session counts from the
 write that creates its document, which costs one more call when the
-request's touch came before it. An ended id is not stamped again: a
+request's touch came before it. Removing every value leaves the document
+(its `__meta` stays), so such a session still counts until it expires;
+`remove('')` deletes the document itself. An ended id is not stamped again: a
 request still running on it after a logout does not count it back in.
 Counting is one `ZCOUNT`:
 
@@ -762,7 +784,8 @@ creates carries a TTL by construction:
 - **locks**: always `SET ... PX lock_ttl_ms` - a crashed holder's lock
   self-collects within milliseconds;
 - the **retired mark** of a destroyed or renamed id: set with a lifetime of
-  `RETIRED_SECONDS`, after which the id is an unused id again;
+  `RETIRED_SECONDS`, after which the id is an unused id again for a
+  request that has not seen its document;
 - the **activity sorted set** deliberately has *no* TTL (a `volatile-*`
   eviction policy can then never evict it); its stale members are trimmed
   opportunistically - on every `countActive()` and on ~1% of touches - so it
@@ -781,15 +804,19 @@ On a dedicated session instance prefer `noeviction` with adequate
 `maxmemory`; on an instance shared with a cache, `volatile-ttl` is a
 reasonable compromise (short-lived cache entries are evicted long before
 day-long sessions), but it also evicts the five-minute retired marks long
-before the sessions (see the lifecycle part above).
+before the sessions (see the lifecycle part above): a request that had
+seen the session's document still takes it for ended, a later one with
+the old cookie finds an unused id.
 
 At the memory limit under `noeviction`, a logout still gets through:
 ending an id (`session_end`), removing a value (`session_remove`), the
 touch of a request (`session_touch`) and the release of a lock run there
 (the functions carry `allow-oom`, and the libraries must have been loaded
-before the limit was reached); writes that add values are refused:
-`set()`, `increment()` and `append()` throw phpredis' `RedisException`
-(`OOM`). What runs there grows nothing for an id with nothing stored: its
+before the limit was reached), and so do the reads (they write nothing);
+writes that add values are refused: `set()`, `increment()` and
+`append()` throw phpredis' `RedisException` (`OOM`), and so does
+`regenerateId()`, whose move writes the mark. What runs there grows
+nothing for an id without a document: its
 touch stamps no activity, and ending it writes no mark - except for an id
 a regeneration's mark names, at most one mark for each such mark. With
 `journey.requests` on, the record of the request is refused there too,
@@ -833,10 +860,13 @@ key prefix, a few hundred keys at a time (`SCAN` with `MATCH`, then
   nothing is cleared, and the command reports an error.
 
 The command reports "Sessions cleared." only when every key it was to
-delete is gone, and "Error clearing sessions." otherwise. A request running
-at that moment may write its session back with its next write; the
-phpredis save handler with `locking_enabled: 1` skips the write-back of a
-request whose lock key is gone.
+delete is gone, and "Error clearing sessions." otherwise. Under `json`, a
+request running at that moment that had already seen its session's
+document takes it for ended: its writes are dropped and `isRetired()`
+turns `true`; one that had not may start a session with its next write.
+Under `php`, a request running at that moment may write its session back
+with its next write; the phpredis save handler with `locking_enabled: 1`
+skips the write-back of a request whose lock key is gone.
 
 A prefix is only the beginning of a key name: a project that shares a
 database with other projects gives its sessions a prefix of its own. The
@@ -890,9 +920,10 @@ components that would take the URL to another site: an empty component
 beside others, a `/`, a `\` or a control character in a component, and a
 `:` in the first component of a relative `Url`; the `Url` of a browser's
 request holds none of these. Nothing else is instantiated, and nothing
-in a session is unserialized into an object: `unserialize()` reads only
-the string leaf, only a payload that is one serialized string, with no
-class allowed; any other leaf reads back as the stored map.
+in a session is unserialized into an object: `unserialize()` gets only
+the payload of a string leaf that starts as a serialized string, with no
+class allowed, and reads that one string; a payload with anything after
+it, and any other leaf, reads back as the stored map.
 
 A stored array may hold any keys, `__class` and `__php_serialized__`
 included (a form field `address[__class]`, a decoded JSON body). Such a

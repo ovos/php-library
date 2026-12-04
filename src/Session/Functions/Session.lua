@@ -20,13 +20,19 @@
 	value's lock keys, each with the token the caller took it with ('' for
 	none): a lock whose key holds that token is the caller's own, any other
 	held lock refuses - the caller waits for that lock and retries. Reads
-	check the lock keys the same way. A write is planned before anything is
-	written and done in one step: it answers "__conflict__:<n>" when a list
-	that holds entries is in the way of the path (n = the segments above
-	it), "__reserved__:<n>" when the path names a reserved key inside a
-	stored object (n = the segments above the object), "__unwritten__" when
-	the write did not land and "__overflow__" when an increment would leave
-	the range of numbers; nothing is changed then.
+	take the retired mark and check the lock keys the same way. Every write
+	and read also takes a "seen" flag, '1' from a caller that has seen the
+	document: for that caller a document that is gone means the id was
+	ended, also once the mark has expired, so a write is refused as at the
+	mark and creates nothing, and a read answers "__ended__", as every read
+	does while the mark exists. A caller that has not seen the document (a
+	new session) creates it with its first write. A write is planned before
+	anything is written and done in one step: it answers "__conflict__:<n>"
+	when a list that holds entries is in the way of the path (n = the
+	segments above it), "__reserved__:<n>" when the path names a reserved
+	key inside a stored object (n = the segments above the object),
+	"__unwritten__" when the write did not land and "__overflow__" when an
+	increment would leave the range of numbers; nothing is changed then.
 	On a Redis Cluster every key passed to a function must share the
 	document's hash slot (hashtag prefixes).
 
@@ -131,12 +137,22 @@ local function session_foreign(keys, first, args, token_first)
 	return nil
 end
 
--- The "__locked__:<n>" marker of a write that must not happen: the id is
--- ended (its retired mark, keys[2], exists: n = 0) - a write must not
--- revive it - or another request holds one of the value's locks
--- (keys[3..]: n = 1 and up); nil when the write may go ahead
-local function session_refused(keys, args, token_first)
+-- Whether the id is ended: its retired mark (keys[2]) exists, or the
+-- caller has seen the document (seen = '1') and it is gone
+local function session_ended(keys, seen)
 	if redis.call('EXISTS', keys[2]) == 1 then
+		return true
+	end
+
+	return seen == '1' and redis.call('EXISTS', keys[1]) == 0
+end
+
+-- The "__locked__:<n>" marker of a write that must not happen: the id is
+-- ended (n = 0, see session_ended) - a write must not revive it - or
+-- another request holds one of the value's locks (keys[3..]: n = 1 and
+-- up); nil when the write may go ahead
+local function session_refused(keys, args, seen, token_first)
+	if session_ended(keys, seen) then
 		return '__locked__:0'
 	end
 
@@ -246,9 +262,9 @@ end
 
 -- Sets a JSON-encoded value at a nested path, creating missing parents
 -- keys: [document, retired mark, lock...]
--- args: [ttl_ms, now, value, path_json, token...]
+-- args: [ttl_ms, now, value, path_json, seen, token...]
 local function session_set(keys, args)
-	local refused = session_refused(keys, args, 5)
+	local refused = session_refused(keys, args, args[5], 6)
 	if refused then
 		return refused
 	end
@@ -278,9 +294,9 @@ redis.register_function('[prefix]session_set', session_set)
 -- Atomically increments a numeric value at a nested path, creating it
 -- (and missing parents) when necessary; returns the new value as JSON
 -- keys: [document, retired mark, lock...]
--- args: [ttl_ms, now, by, path_json, token...]
+-- args: [ttl_ms, now, by, path_json, seen, token...]
 local function session_increment(keys, args)
-	local refused = session_refused(keys, args, 5)
+	local refused = session_refused(keys, args, args[5], 6)
 	if refused then
 		return refused
 	end
@@ -318,9 +334,9 @@ redis.register_function('[prefix]session_increment', session_increment)
 -- limit); returns the array length. Anything but a list there is replaced
 -- by a list of the entry
 -- keys: [document, retired mark, lock...]
--- args: [ttl_ms, now, limit, entry, path_json, token...]
+-- args: [ttl_ms, now, limit, entry, path_json, seen, token...]
 local function session_append(keys, args)
-	local refused = session_refused(keys, args, 6)
+	local refused = session_refused(keys, args, args[6], 7)
 	if refused then
 		return refused
 	end
@@ -352,10 +368,11 @@ redis.register_function('[prefix]session_append', session_append)
 
 -- Deletes the value at a nested path; never creates the document or a
 -- parent; returns the number of deleted values
--- keys: [document, retired mark, lock...] args: [ttl_ms, path_json, token...]
+-- keys: [document, retired mark, lock...]
+-- args: [ttl_ms, path_json, seen, token...]
 -- allow-oom: a logout must get through at the memory limit
 local function session_remove(keys, args)
-	local refused = session_refused(keys, args, 3)
+	local refused = session_refused(keys, args, args[3], 4)
 	if refused then
 		return refused
 	end
@@ -379,21 +396,27 @@ redis.register_function
 	flags = {'allow-oom'}
 }
 
--- Reads the values at nested paths after the lock checks: a lock another
+-- Reads the values at nested paths after the checks: an ended id (see
+-- session_ended) answers "__ended__" and waits for no lock; a lock another
 -- request holds answers "__locked__:<n>" (n = the 0-based index among the
 -- lock keys); otherwise one JSON list of the JSON.GET reply of each path,
 -- as stored ("[]" for a path that holds no value)
--- keys: [document, lock...] args: [count, path_json..., token...]
+-- keys: [document, retired mark, lock...]
+-- args: [count, seen, path_json..., token...]
 local function session_get(keys, args)
 	local count = tonumber(args[1])
-	local foreign = session_foreign(keys, 2, args, count + 2)
+	if session_ended(keys, args[2]) then
+		return '__ended__'
+	end
+
+	local foreign = session_foreign(keys, 3, args, count + 3)
 	if foreign then
 		return '__locked__:' .. foreign
 	end
 
 	local replies = {}
 	for i = 1, count do
-		local segments = cjson.decode(args[i + 1])
+		local segments = cjson.decode(args[i + 2])
 		local path = session_resolve(keys[1], segments, #segments)
 		local reply = path and redis.call('JSON.GET', keys[1], path)
 		replies[i] = reply or '[]'
@@ -408,11 +431,15 @@ redis.register_function
 	flags = {'no-writes'}
 }
 
--- The JSON.TYPE of the value at a nested path after the lock checks
--- (see session_get), '' when there is no value
--- keys: [document, lock...] args: [path_json, token...]
+-- The JSON.TYPE of the value at a nested path after the checks (see
+-- session_get), '' when there is no value
+-- keys: [document, retired mark, lock...] args: [path_json, seen, token...]
 local function session_type(keys, args)
-	local foreign = session_foreign(keys, 2, args, 2)
+	if session_ended(keys, args[2]) then
+		return '__ended__'
+	end
+
+	local foreign = session_foreign(keys, 3, args, 3)
 	if foreign then
 		return '__locked__:' .. foreign
 	end
@@ -431,12 +458,17 @@ redis.register_function
 
 -- Reads the value at a nested path for the request that took its lock:
 -- whether the lock key holds the request's token (1) or not (0), and the
--- JSON.GET reply of the path as session_get gives it
--- keys: [document, lock] args: [path_json, token]
+-- JSON.GET reply of the path as session_get gives it, "__ended__" for an
+-- ended id (see session_ended)
+-- keys: [document, retired mark, lock] args: [path_json, token, seen]
 local function session_get_held(keys, args)
 	local held = 0
-	if args[2] ~= '' and redis.call('GET', keys[2]) == args[2] then
+	if args[2] ~= '' and redis.call('GET', keys[3]) == args[2] then
 		held = 1
+	end
+
+	if session_ended(keys, args[3]) then
+		return {held, '__ended__'}
 	end
 
 	local segments = cjson.decode(args[1])
@@ -458,20 +490,22 @@ redis.register_function
 -- so that ending the old id later can end the new one too; a caller that
 -- passes no new id gets '1', which names no id. When that mark already
 -- exists, another request has ended the old id: nothing is moved or
--- created and -1 is returned. With a fourth key, the activity set, the old
--- id leaves it and the new id of a moved document is stamped into it in
--- the same step: nothing is left to do once the move is done, and no
--- logout can come between the move and the stamp
+-- created and -1 is returned; so it is for a caller that has seen the old
+-- document (the sixth argument '1') once that document is gone. With a
+-- fourth key, the activity set, the old id leaves it and the new id of a
+-- moved document is stamped into it in the same step: nothing is left to
+-- do once the move is done, and no logout can come between the move and
+-- the stamp
 -- Multi-key: on a Redis Cluster all keys must share a hash slot
 -- keys: [old document, new document, retired mark?, activity?]
--- args: [ttl_ms, retired_ms?, new_id?, now?, old_id?]
+-- args: [ttl_ms, retired_ms?, new_id?, now?, old_id?, seen?]
 local function session_rename(keys, args)
 	local old_key = keys[1]
 	local new_key = keys[2]
 	local ttl_ms = args[1]
 
 	if keys[3] then
-		if redis.call('EXISTS', keys[3]) == 1 then
+		if session_ended({old_key, keys[3]}, args[6]) then
 			return -1
 		end
 
@@ -500,13 +534,15 @@ redis.register_function('[prefix]session_rename', session_rename)
 -- Copies a session document to a new id and keeps the old one (an id
 -- regeneration that leaves the old id usable). The mark check and the copy
 -- are one step: when the old id's retired mark exists, another request has
--- ended it, nothing is created and -1 is returned. 0 when there is no
--- document to copy, 1 after the copy. With a fourth key, the activity set,
--- the new id of a copied document is stamped into it in the same step
+-- ended it, nothing is created and -1 is returned; so it is for a caller
+-- that has seen the old document (the fourth argument '1') once that
+-- document is gone. 0 when there is no document to copy, 1 after the copy.
+-- With a fourth key, the activity set, the new id of a copied document is
+-- stamped into it in the same step
 -- keys: [old document, new document, retired mark, activity?]
--- args: [ttl_ms, now?, new_id?]
+-- args: [ttl_ms, now, new_id, seen?]
 local function session_copy(keys, args)
-	if redis.call('EXISTS', keys[3]) == 1 then
+	if session_ended({keys[1], keys[3]}, args[4]) then
 		return -1
 	end
 
@@ -559,7 +595,7 @@ redis.register_function
 
 -- Slides the document's expiration and, with an activity set given,
 -- stamps the id into it - only while the document exists and the id is
--- not ended: an id with nothing stored adds nothing, so a stream of new
+-- not ended: an id without a document adds nothing, so a stream of new
 -- cookie ids grows no memory, and the retired mark keeps a late request
 -- from putting an ended id back. A trim time drops the members not stamped
 -- since. Returns 1 when the document exists, 0 when it does not

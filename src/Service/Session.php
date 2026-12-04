@@ -20,6 +20,7 @@ use Closure;
 use Redis as RedisClient;
 use RedisClusterException;
 use RedisException;
+use SensitiveParameter;
 
 use function addcslashes;
 use function array_filter;
@@ -365,9 +366,10 @@ class Session extends Service
 	
 	/**
 	 * Whether this request found its session id ended by another request
-	 * (json handler: a dropped write or a refused regenerateId()). It
-	 * reports only what this request has seen, does no storage I/O and
-	 * starts nothing; always false under the php handler
+	 * (json handler: a dropped write, a refused regenerateId(), or a read
+	 * that read nothing because the id was ended). It reports only what this
+	 * request has seen, does no storage I/O and starts nothing; always false
+	 * under the php handler
 	 */
 	public function isRetired(): bool
 	{
@@ -617,6 +619,7 @@ class Session extends Service
 	 * @param array{host: string, port: int, timeout: float, read_timeout: float, stream: ?array, auth: string|array|null, database: int, prefix: string} $entry
 	 */
 	protected function flushSavePathEntry(
+		#[SensitiveParameter]
 		array $entry,
 	): bool
 	{
@@ -680,6 +683,7 @@ class Session extends Service
 	 * @return list<array{host: string, port: int, timeout: float, read_timeout: float, stream: ?array, auth: string|array|null, database: int, prefix: string}>|null
 	 */
 	protected function savePathEntries(
+		#[SensitiveParameter]
 		string $savePath,
 	): ?array
 	{
@@ -704,6 +708,7 @@ class Session extends Service
 	 * @return array{host: string, port: int, timeout: float, read_timeout: float, stream: ?array, auth: string|array|null, database: int, prefix: string}|null
 	 */
 	protected function savePathEntry(
+		#[SensitiveParameter]
 		string $item,
 	): ?array
 	{
@@ -775,7 +780,9 @@ class Session extends Service
 	 * @return array{host: string, port: int}|null
 	 */
 	protected function savePathAddress(
+		#[SensitiveParameter]
 		string $base,
+		#[SensitiveParameter]
 		string $item,
 	): ?array
 	{

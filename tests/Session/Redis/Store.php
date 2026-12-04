@@ -5,6 +5,7 @@ namespace Tests\Session\Redis;
 
 use Ovos\ArrayObject;
 use Ovos\Cache\MemoLock\Redis as MemoLock;
+use Ovos\Cache\Redis\Functions;
 use Ovos\Connection\Redis as Connection;
 use Ovos\Container\Inject;
 use Ovos\Exception;
@@ -20,21 +21,29 @@ use Redis as RedisClient;
 use RedisException;
 use Throwable;
 
+use function Ovos\container;
+
 use function array_fill;
 use function array_filter;
 use function bin2hex;
 use function count;
+use function date;
+use function file_get_contents;
 use function hash;
 use function implode;
 use function is_array;
+use function is_file;
 use function is_string;
 use function microtime;
 use function random_bytes;
 use function str_contains;
+use function substr;
 use function time;
+use function unlink;
 use function usleep;
 
 use const INF;
+use const LOGS_DIR;
 use const NAN;
 use const PHP_FLOAT_MAX;
 use const PHP_INT_MAX;
@@ -412,6 +421,26 @@ class Store extends Test
 	}
 	
 	/**
+	 * The text of today's log file of a base name in LOGS_DIR, which is
+	 * deleted; '' when there is none
+	 */
+	protected function takeLog(
+		string $filename,
+	): string
+	{
+		$file = LOGS_DIR . $filename . '_' . date('Y_m_d') . '.txt';
+		if(is_file($file) === false)
+		{
+			return '';
+		}
+		
+		$log = (string)file_get_contents($file);
+		unlink($file);
+		
+		return $log;
+	}
+	
+	/**
 	 * The activity sorted set end() is given
 	 */
 	protected function activityKey(): string
@@ -562,6 +591,148 @@ class Store extends Test
 			&& $store->get($ended, ['v']) === null
 			&& $store->set($other, ['v'], 2) === true
 			&& $store->get($other, ['v']) === 2;
+	}
+	
+	/**
+	 * RULE: a caller that has seen an id's document never creates it again:
+	 * once the document is gone, with no mark left, every write answers that
+	 * it was dropped, a rename or a copy answers -1, nothing is created and
+	 * no mark is left; every read answers no value and sets $ended. Within
+	 * the mark a read sets $ended for any caller. Without $seen a missing
+	 * document is a new session: the first write creates it, nothing ends.
+	 * Falsify: drop the document check from session_refused().
+	 */
+	public function aCallerThatSawTheDocumentNeverCreatesItAgain(): bool
+	{
+		$store = $this->store();
+		$gone = $this->id();
+		$target = $this->id();
+		
+		$dropped = $store->set($gone, ['v'], 1, seen: true) === false
+			&& $store->remove($gone, ['v'], seen: true) === false
+			&& $store->increment($gone, ['n'], seen: true) === false
+			&& $store->append($gone, ['log'], 'a', seen: true) === false
+			&& $store->rename($gone, $target, seen: true) === -1
+			&& $store->copy($gone, $target, seen: true) === -1
+			&& $store->exists($gone) === false
+			&& $store->exists($target) === false
+			&& $this->exists($this->key($gone, 'retired')) === false;
+		
+		$values = [
+			$store->get($gone, ['v'], seen: true, ended: $get),
+			$store->read($gone, ['v'], seen: true, ended: $read),
+			$store->type($gone, ['v'], seen: true, ended: $type),
+			$store->has($gone, ['v'], seen: true, ended: $has),
+			$store->getMany($gone, [['v']], seen: true, ended: $many),
+			$store->lock($gone, ['v'], seen: true, ended: $lock),
+		];
+		$readsEnded = [$get, $read, $type, $has, $many, $lock] === [true, true, true, true, true, true];
+		
+		// within the mark the read needs no $seen
+		$marked = $this->id();
+		$store->set($marked, ['v'], 1);
+		$store->end($marked, $this->activityKey());
+		$store->get($marked, ['v'], ended: $markedEnded);
+		
+		// a new session: no $seen, the first write creates the document
+		$fresh = $this->id();
+		$freshRead = $store->get($fresh, ['v'], ended: $freshEnded);
+		$created = $store->set($fresh, ['v'], 1);
+		$again = $store->set($fresh, ['v'], 2, seen: true);
+		
+		return $dropped === true
+			&& $values === [null, null, null, false, ['v' => null], null]
+			&& $readsEnded === true
+			&& $markedEnded === true
+			&& $freshRead === null
+			&& $freshEnded === false
+			&& $created === true
+			&& $again === true
+			&& $store->get($fresh, ['v'], seen: true, ended: $liveEnded) === 2
+			&& $liveEnded === false;
+	}
+	
+	/**
+	 * RULE: the lock debug file names a session lock by its path, never by
+	 * the session id, and holds no stack trace that would carry the id as an
+	 * argument.
+	 * Falsify: let the store build a plain MemoLock\Redis.
+	 */
+	public function theLockDebugLogNamesThePathNotTheId(): bool
+	{
+		$filename = 'tests_session_lock_' . bin2hex(random_bytes(4));
+		$store = new SessionStore(
+			$this->connection,
+			$this->queueConnection,
+			self::PREFIX,
+			new ArrayObject([
+				'lifetime' => 60,
+				'lock' => [
+					'enabled' => true,
+					'lock_ttl_ms' => 3000,
+					'wait_attempts' => 3,
+					'debug' => [
+						'enabled' => true,
+						'filename' => $filename,
+					],
+				],
+			]),
+		);
+		$this->stores[] = $store;
+		
+		$sessionId = $this->id();
+		$store->set($sessionId, ['basket', 'items'], [1]);
+		$store->lock($sessionId, ['basket', 'items']);
+		$store->release($sessionId, ['basket', 'items']);
+		$store->lock($sessionId, []);
+		$store->release($sessionId, []);
+		
+		$log = $this->takeLog($filename);
+		
+		return str_contains($log, '"basket.items"') === true
+			&& str_contains($log, 'the root') === true
+			&& str_contains($log, substr($sessionId, 0, 12)) === false
+			&& str_contains($log, '#0 ') === false;
+	}
+	
+	/**
+	 * RULE: the slow log of the session's calls names the function and its
+	 * time, not its keys and arguments: no session id, no stored value; a
+	 * call of another library on the same connection still lists them.
+	 * Falsify: send the session store's keys and arguments to the slow log.
+	 */
+	public function theSlowLogLeavesOutTheSessionsKeysAndValues(): bool
+	{
+		$filename = 'tests_session_slow_' . bin2hex(random_bytes(4));
+		// in place of the configured slow log: every call is slow enough
+		$config = $this->connectionConfig->getArrayCopy();
+		$config['slow_log'] = [
+			'enabled' => true,
+			'threshold' => 0.000001,
+			'filename' => $filename,
+		];
+		$connection = new Connection(new ArrayObject($config));
+		container()->injectObject($connection);
+		$connection->connect();
+		
+		$store = $this->store(connection: $connection);
+		$sessionId = $this->id();
+		$store->set($sessionId, ['user'], ['email' => 'visitor@example.test']);
+		$store->get($sessionId, ['user']);
+		$store->lock($sessionId, ['user']);
+		$store->release($sessionId, ['user']);
+		
+		// another library's call: its keys stay in the log
+		$functions = new Functions(MemoLock::LIBRARIES, $connection, self::PREFIX);
+		$functions->call('memolock_renew_lock', [self::PREFIX . ':other-key'], ['token', 1000]);
+		
+		$log = $this->takeLog($filename);
+		
+		return str_contains($log, 'session_set') === true
+			&& str_contains($log, 'memolock_release_lock_and_publish') === true
+			&& str_contains($log, $sessionId) === false
+			&& str_contains($log, 'visitor@example.test') === false
+			&& str_contains($log, self::PREFIX . ':other-key') === true;
 	}
 	
 	/**

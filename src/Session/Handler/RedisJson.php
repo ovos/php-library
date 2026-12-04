@@ -20,6 +20,7 @@ use RedisCluster as RedisClusterClient;
 use RedisClusterException;
 use RedisException;
 
+use function array_filter;
 use function array_values;
 use function count;
 use function in_array;
@@ -47,10 +48,16 @@ use function time;
  * destroy() and rename() leave a retired mark on the old id for
  * RETIRED_SECONDS: a write to that id from a request still running on
  * it is dropped, so the document does not come back, and that request
- * cannot rename the id either. destroy() leaves no mark on an id that
- * held nothing, neither a document nor a mark, unless a rename's mark
- * named it. isRetired() tells such a request what it
- * met; only open() with a fresh id (destroy() in the service) ends that.
+ * cannot rename the id either; a read on it reads nothing. destroy()
+ * leaves no mark on an id that held nothing, neither a document nor a
+ * mark, unless a rename's mark named it. Once this request has seen the
+ * document of its id (its touch found it, a read found a value, or its own
+ * write landed), a document that is gone means the id was ended, also
+ * after the mark expired: its writes are dropped and its reads read
+ * nothing the same way. Only an id this request issued itself (a new
+ * session's first write, a rename's new id, a fresh id) creates a
+ * document. isRetired() tells such a request what it met; only open()
+ * with a fresh id (destroy() in the service) ends that.
  * A rename's mark holds the new id: a destroy() from a request still on
  * the old id ends the new id too, so a logout cannot lose to an id
  * regeneration that came first.
@@ -164,10 +171,18 @@ class RedisJson
 	protected bool $unstamped = false;
 	
 	/**
-	 * The bound id refused a write or a rename of this request because
-	 * another request had ended it (its retired mark exists)
+	 * The bound id refused a write, a rename or a read of this request
+	 * because another request had ended it: its retired mark exists, or the
+	 * document this request has seen is gone
 	 */
 	protected bool $retired = false;
+	
+	/**
+	 * This request has seen the bound id's document: its touch found it, a
+	 * read found a value in it, or a write of this request landed. From then
+	 * on, a document that is gone means the id was ended (see the store)
+	 */
+	protected bool $seen = false;
 	
 	public function __construct(
 		Connection $connection,
@@ -203,7 +218,9 @@ class RedisJson
 	
 	/**
 	 * Binds the handler to a session id - no I/O happens here; that the
-	 * previous id was ended by another request does not carry over
+	 * previous id was ended by another request does not carry over, nor does
+	 * what this request saw of it: the touch runs again for the new id,
+	 * riding on its first session operation
 	 */
 	public function open(
 		string $sessionId,
@@ -211,10 +228,9 @@ class RedisJson
 	{
 		$this->sessionId = $sessionId;
 		$this->retired = false;
-		
-		// the touch is once per request: after it, a new id is stamped by its
-		// first write
-		$this->unstamped = $this->touched;
+		$this->seen = false;
+		$this->touched = false;
+		$this->unstamped = false;
 		
 		return $this;
 	}
@@ -227,8 +243,9 @@ class RedisJson
 	/**
 	 * Whether another request has ended the bound id while this one ran
 	 * on it, as far as this request has seen: true after its first write
-	 * that was dropped or rename that was refused by the retired mark;
-	 * reads do not check the mark, and asking does no I/O
+	 * that was dropped, rename that was refused or read that read nothing
+	 * because the id was ended (its retired mark exists, or the document
+	 * this request had seen is gone); asking does no I/O
 	 */
 	public function isRetired(): bool
 	{
@@ -296,7 +313,10 @@ class RedisJson
 			return false;
 		}
 		
-		return $this->store->exists($this->sessionId);
+		$exists = $this->store->exists($this->sessionId);
+		$this->seen = $this->seen || $exists;
+		
+		return $exists;
 	}
 	
 	/**
@@ -312,7 +332,9 @@ class RedisJson
 		$this->checkPaths([$path]);
 		$this->touch();
 		
-		return $this->store->get((string)$this->sessionId, $path);
+		$value = $this->store->get((string)$this->sessionId, $path, $this->seen, $ended);
+		
+		return $this->observe($value, $ended);
 	}
 	
 	/**
@@ -331,7 +353,8 @@ class RedisJson
 		$this->touch();
 		
 		// the hierarchical lock checks ride with the type peek
-		$type = $this->store->type((string)$this->sessionId, $path);
+		$type = $this->store->type((string)$this->sessionId, $path, $this->seen, $ended);
+		$this->observe($type, $ended);
 		
 		// containers and missing values stay lazy
 		if($type === null
@@ -340,7 +363,9 @@ class RedisJson
 			return $this->node($path);
 		}
 		
-		return $this->store->read((string)$this->sessionId, $path);
+		$value = $this->store->read((string)$this->sessionId, $path, $this->seen, $ended);
+		
+		return $this->observe($value, $ended);
 	}
 	
 	/**
@@ -362,7 +387,12 @@ class RedisJson
 		$this->checkPaths($paths);
 		$this->touch();
 		
-		return $this->store->getMany((string)$this->sessionId, $paths);
+		$values = $this->store->getMany((string)$this->sessionId, $paths, $this->seen, $ended);
+		
+		// one value found is enough to have seen the document
+		$found = array_filter($values, static fn(mixed $value): bool => $value !== null) !== [];
+		
+		return $this->observe($values, $ended, $found);
 	}
 	
 	/**
@@ -378,7 +408,9 @@ class RedisJson
 		$this->checkPaths([$path]);
 		$this->touch();
 		
-		return $this->store->lock((string)$this->sessionId, $path);
+		$value = $this->store->lock((string)$this->sessionId, $path, $this->seen, $ended);
+		
+		return $this->observe($value, $ended);
 	}
 	
 	/**
@@ -439,12 +471,13 @@ class RedisJson
 		
 		// the touch runs once the value is encoded: a value the session cannot
 		// store is refused before anything is sent
-		if($this->store->set((string)$this->sessionId, $path, $value, $this->touch(...)) === false)
+		if($this->store->set((string)$this->sessionId, $path, $value, $this->touch(...), $this->seen) === false)
 		{
 			$this->retired = true;
 		}
 		else
 		{
+			$this->seen = true;
 			$this->stamp();
 		}
 		
@@ -459,7 +492,9 @@ class RedisJson
 		$this->checkPaths([$path]);
 		$this->touch();
 		
-		return $this->store->has((string)$this->sessionId, $path);
+		$has = $this->store->has((string)$this->sessionId, $path, $this->seen, $ended);
+		
+		return $this->observe($has, $ended, $has);
 	}
 	
 	/**
@@ -475,9 +510,15 @@ class RedisJson
 		$this->checkPaths([$path]);
 		$this->touch();
 		
-		if($this->store->remove((string)$this->sessionId, $path) === false)
+		if($this->store->remove((string)$this->sessionId, $path, $this->seen) === false)
 		{
 			$this->retired = true;
+		}
+		elseif($path === [])
+		{
+			// the document is gone by this request's own hand: the id is not
+			// ended, its next write starts the document again
+			$this->seen = false;
 		}
 		
 		$this->releaseLock($path);
@@ -506,13 +547,14 @@ class RedisJson
 		$this->checkPaths([$path]);
 		$this->touch();
 		
-		$result = $this->store->increment((string)$this->sessionId, $path, $by);
+		$result = $this->store->increment((string)$this->sessionId, $path, $by, $this->seen);
 		if($result === false)
 		{
 			$this->retired = true;
 		}
 		else
 		{
+			$this->seen = true;
 			$this->stamp();
 		}
 		
@@ -545,13 +587,14 @@ class RedisJson
 		}
 		
 		// the touch runs once the entry is encoded, as in set()
-		$length = $this->store->append((string)$this->sessionId, $path, $value, $limit, $this->touch(...));
+		$length = $this->store->append((string)$this->sessionId, $path, $value, $limit, $this->touch(...), $this->seen);
 		if($length === false)
 		{
 			$this->retired = true;
 		}
 		else
 		{
+			$this->seen = true;
 			$this->stamp();
 		}
 		
@@ -734,11 +777,12 @@ class RedisJson
 		
 		// one atomic step either way, document or not: the move marks the
 		// old id with the new one, the copy keeps the old id unmarked; a mark
-		// that is already there refuses both with -1. Nothing follows the
-		// step: once it ran, the id change is done
+		// that is already there, or a document this request saw that is gone,
+		// refuses both with -1. Nothing follows the step: once it ran, the id
+		// change is done
 		$moved = $deleteOld === true
-			? $this->store->rename($oldSessionId, $newSessionId, $this->activityKey())
-			: $this->store->copy($oldSessionId, $newSessionId, $this->activityKey());
+			? $this->store->rename($oldSessionId, $newSessionId, $this->activityKey(), $this->seen)
+			: $this->store->copy($oldSessionId, $newSessionId, $this->activityKey(), $this->seen);
 		if($moved === -1)
 		{
 			$this->retired = true;
@@ -747,9 +791,10 @@ class RedisJson
 		}
 		
 		// the new id has refused nothing yet; without a document it is
-		// stamped by its first write
+		// stamped by its first write, which also creates it
 		$this->sessionId = $newSessionId;
 		$this->retired = false;
+		$this->seen = $moved === 1;
 		$this->unstamped = $moved === 0;
 		
 		return $moved === 1;
@@ -802,12 +847,37 @@ class RedisJson
 		// the activity stamp rides in the call of the expiration slide, and so
 		// does the opportunistic cleanup of long-gone sessions; an id with no
 		// document is not stamped
-		$this->unstamped = $this->store->touch((string)$this->sessionId,
+		$exists = $this->store->touch((string)$this->sessionId,
 			activityKey: $this->activityKey(),
 			trimBefore: random_int(1, 100) === 100
 				? time() - $this->store->getLifetime()
 				: null,
-		) === false;
+		);
+		$this->unstamped = $exists === false;
+		$this->seen = $this->seen || $exists;
+	}
+	
+	/**
+	 * Takes in what a read learned: an ended id retires the bound id, and a
+	 * value found ($found, by default a result other than null) shows the
+	 * document. Returns the result
+	 */
+	protected function observe(
+		mixed $result,
+		?bool $ended,
+		?bool $found = null,
+	): mixed
+	{
+		if($ended === true)
+		{
+			$this->retired = true;
+		}
+		elseif(($found ?? $result !== null) === true)
+		{
+			$this->seen = true;
+		}
+		
+		return $result;
 	}
 	
 	/**

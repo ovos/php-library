@@ -26,6 +26,7 @@ use function Ovos\container;
 use function bin2hex;
 use function count;
 use function is_array;
+use function is_int;
 use function preg_match;
 use function random_bytes;
 
@@ -621,6 +622,259 @@ class RetiredId extends Test
 	}
 	
 	/**
+	 * RULE: a request that opened a session never brings its document back
+	 * once another request ended it, also after the retired mark is gone:
+	 * every write route is dropped, the request reads the id as retired,
+	 * and a later request with the old cookie finds nothing. An id change is
+	 * refused the same way, so no new id carries the ended session on.
+	 * Falsify: send the "seen" flag as '' from the store's writes.
+	 */
+	public function aWriteAfterTheMarkNeverBringsBackTheSessionItOpened(): bool
+	{
+		$routes = [
+			'set' => static fn(SessionService $service): mixed => $service->set('user', ['id' => 42]),
+			'set root' => static fn(SessionService $service): mixed => $service->set('', ['user' => ['id' => 42]]),
+			'remove' => static fn(SessionService $service): mixed => $service->remove('flash'),
+			'increment' => static fn(SessionService $service): mixed => $service->increment('count'),
+			'append' => static fn(SessionService $service): mixed => $service->append('recent', 7),
+			'update' => static function(SessionService $service): mixed
+			{
+				$service->update('user', static fn(mixed $user): array => ['id' => 42]);
+				
+				return null;
+			},
+			'getLocked' => static function(SessionService $service): mixed
+			{
+				$service->getLocked('user');
+				$service->set('user', ['id' => 42]);
+				
+				return null;
+			},
+			'addAction' => static fn(SessionService $service): mixed => $service->addAction('bought'),
+			'addRequest' => static fn(SessionService $service): mixed => $service->addRequest('GET', '/'),
+			'magic' => static function(SessionService $service): mixed
+			{
+				$service->user = ['id' => 42];
+				
+				return null;
+			},
+			'node' => static function(SessionService $service): mixed
+			{
+				$service->basket->items = [1];
+				
+				return null;
+			},
+			'regenerateId' => static fn(SessionService $service): mixed => $service->regenerateId(),
+			'regenerateId(false)' => static fn(SessionService $service): mixed => $service->regenerateId(false),
+		];
+		
+		$client = $this->connection->getClient();
+		foreach($routes as $route)
+		{
+			[$service, $sessionId] = $this->openedThenEnded(expired: true);
+			
+			$answer = $route($service);
+			
+			if((int)$client->exists(self::PREFIX . ':' . $sessionId) !== 0
+				|| $service->isRetired() === false
+				|| $service->getId() !== $sessionId
+				|| $service->cookies !== []
+				|| ($answer !== null && $answer !== false)
+				|| $service->get('user') !== null
+				|| $this->handler($sessionId)->get(['user']) !== null)
+			{
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	/**
+	 * RULE: a session this request started itself is not started twice: once
+	 * its first write created the document, a write after another request
+	 * ended it, the mark gone, is dropped as well.
+	 * Falsify: leave the handler's "seen" flag as it was after a write that
+	 * landed.
+	 */
+	public function aSessionThisRequestStartedDoesNotComeBackEither(): bool
+	{
+		$service = $this->service();
+		$sessionId = $this->sessionId();
+		$service->bindJson($sessionId);
+		$service->set('cart', 1);
+		$created = $this->handler($sessionId)->exists();
+		
+		$this->handler($sessionId)->destroy();
+		$this->expireMark($sessionId);
+		$service->set('cart', 2);
+		
+		return $created === true
+			&& $this->handler($sessionId)->exists() === false
+			&& $service->isRetired() === true;
+	}
+	
+	/**
+	 * RULE: a request that only reads learns that another request ended its
+	 * id: within the mark's five minutes and, when the request had opened
+	 * the session, after it. Every read route reads nothing then and turns
+	 * isRetired() true.
+	 * Falsify: answer the values in session_get without looking at the mark.
+	 */
+	public function aReadThatMeetsAnEndedIdSaysSo(): bool
+	{
+		$routes = [
+			'get' => static fn(SessionService $service): mixed => $service->get('user'),
+			'getMany' => static fn(SessionService $service): mixed => $service->getMany(['user', 'cart'])['user'],
+			'has' => static fn(SessionService $service): mixed => $service->has('user') === true ? true : null,
+			'magic' => static fn(SessionService $service): mixed => isset($service->user) === true ? true : null,
+			'peek' => static fn(SessionService $service): mixed => is_int($service->level) === true ? true : null,
+			'getLocked' => static function(SessionService $service): mixed
+			{
+				$user = $service->getLocked('user');
+				$service->releaseLock('user');
+				
+				return $user;
+			},
+			'getJourney' => static fn(SessionService $service): mixed => $service->getJourney() !== [] ? true : null,
+		];
+		
+		foreach([false, true] as $expired)
+		{
+			foreach($routes as $route)
+			{
+				[$service] = $this->openedThenEnded(expired: $expired);
+				
+				if($route($service) !== null
+					|| $service->isRetired() === false)
+				{
+					return false;
+				}
+			}
+		}
+		
+		return true;
+	}
+	
+	/**
+	 * RULE: an id with no document still starts a session at its first
+	 * write: a new visitor's cookie id, a session that expired before the
+	 * request came, an id that held a session the request removed itself.
+	 * Such writes land, and nothing is taken for retired. The control for the
+	 * rules above.
+	 * Falsify: refuse a write in session_set whenever the document is missing.
+	 */
+	public function anIdWithNoDocumentStillStartsASession(): bool
+	{
+		$client = $this->connection->getClient();
+		
+		// a new visitor: the cookie names an id with nothing stored
+		$visitor = $this->service();
+		$visitorId = $this->sessionId();
+		$visitor->bindJson($visitorId);
+		$visitorRead = $visitor->get('user');
+		$visitor->set('user', ['id' => 7]);
+		$visitor->increment('count');
+		
+		// the session expired before the request came
+		$expiredId = $this->sessionId();
+		$this->handler($expiredId)->set(['user'], ['id' => 7]);
+		$client->del(self::PREFIX . ':' . $expiredId);
+		$expired = $this->service();
+		$expired->bindJson($expiredId);
+		$expiredRead = $expired->get('user');
+		$expired->set('cart', 1);
+		
+		// the request empties its own session by the root and writes again
+		$own = $this->service();
+		$ownId = $this->sessionId();
+		$own->bindJson($ownId);
+		$own->set('user', ['id' => 7]);
+		$own->remove('');
+		$emptied = $this->handler($ownId)->exists();
+		$own->set('cart', 1);
+		
+		return $visitorRead === null
+			&& $visitor->isRetired() === false
+			&& $this->handler($visitorId)->get(['user']) === ['id' => 7]
+			&& $this->handler($visitorId)->get(['count']) === 1
+			&& $expiredRead === null
+			&& $expired->isRetired() === false
+			&& $this->handler($expiredId)->get(['cart']) === 1
+			&& $emptied === false
+			&& $own->isRetired() === false
+			&& $this->handler($ownId)->get(['cart']) === 1;
+	}
+	
+	/**
+	 * RULE: a handler bound to another id - a long-running process that
+	 * serves one session after another - learns that id's document from its
+	 * first call there, as it does for the first id: a write after that
+	 * session was ended, the mark gone, is dropped.
+	 * Falsify: keep the touch once per handler in open().
+	 */
+	public function aHandlerBoundToAnotherIdLearnsItsDocument(): bool
+	{
+		$firstId = $this->sessionId();
+		$secondId = $this->sessionId();
+		$this->handler($firstId)->set(['user'], ['id' => 1]);
+		$this->handler($secondId)->set(['user'], ['id' => 2]);
+		
+		$worker = $this->handler($firstId);
+		$worker->get(['user']);
+		$worker->open($secondId);
+		$missing = $worker->get(['nothing']);
+		
+		$this->handler($secondId)->destroy();
+		$this->expireMark($secondId);
+		$worker->set(['user'], ['id' => 2]);
+		
+		return $missing === null
+			&& $this->handler($secondId)->exists() === false
+			&& $worker->isRetired() === true;
+	}
+	
+	/**
+	 * A logged-in session that a service opened by a read, then ended by
+	 * another request; with $expired its retired mark is gone too, as after
+	 * its five minutes: [the service, the id]
+	 *
+	 * @return array{0: SessionService, 1: string}
+	 */
+	protected function openedThenEnded(
+		bool $expired,
+	): array
+	{
+		$sessionId = $this->sessionId();
+		$this->handler($sessionId)->set(['user'], ['id' => 42]);
+		$this->handler($sessionId)->set(['level'], 3);
+		$this->handler($sessionId)->appendJourney(['t' => 1]);
+		
+		$service = $this->service();
+		$service->bindJson($sessionId);
+		$service->get('cart');
+		
+		$this->handler($sessionId)->destroy();
+		if($expired === true)
+		{
+			$this->expireMark($sessionId);
+		}
+		
+		return [$service, $sessionId];
+	}
+	
+	/**
+	 * Deletes an id's retired mark, as its lifetime would
+	 */
+	protected function expireMark(
+		string $sessionId,
+	): void
+	{
+		$this->connection->getClient()
+			->del(self::PREFIX . ':' . $sessionId . ':retired');
+	}
+	
+	/**
 	 * A session service whose sent cookies are recorded instead of sent;
 	 * bindJson() starts the json store on a given id the way startJson()
 	 * does for an id from the request's cookie (on the CLI start() never
@@ -791,9 +1045,10 @@ class RetiredId extends Test
 				string $sessionId,
 				string $newSessionId,
 				?string $activityKey = null,
+				bool $seen = false,
 			): int
 			{
-				$moved = parent::rename($sessionId, $newSessionId, $activityKey);
+				$moved = parent::rename($sessionId, $newSessionId, $activityKey, $seen);
 				if($this->afterMove !== null)
 				{
 					($this->afterMove)();

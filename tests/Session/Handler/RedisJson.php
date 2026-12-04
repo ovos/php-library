@@ -200,9 +200,10 @@ class RedisJson extends Test
 				string $sessionId,
 				string $newSessionId,
 				?string $activityKey = null,
+				bool $seen = false,
 			): int
 			{
-				$moved = parent::rename($sessionId, $newSessionId, $activityKey);
+				$moved = parent::rename($sessionId, $newSessionId, $activityKey, $seen);
 				if($this->afterMove !== null)
 				{
 					($this->afterMove)();
@@ -645,11 +646,15 @@ class RedisJson extends Test
 		$late = $this->bind($markedId);
 		$late->remove(['a']);
 		
+		// a read of the marked id reads nothing: the document itself shows the value
+		$kept = $this->connection->getClient()
+			->rawCommand('JSON.GET', self::PREFIX . ':' . $markedId, '$.a');
+		
 		return $afterIncrement === false
 			&& $afterAppend === false
 			&& $afterUpdate === false
 			&& $other->exists() === false
-			&& $marked->get(['a']) === 1;
+			&& $kept === '[1]';
 	}
 	
 	/**
@@ -862,8 +867,11 @@ class RedisJson extends Test
 		$newExists = (int)$client->exists(self::PREFIX . ':' . $newSessionId);
 		$client->del(self::PREFIX . ':' . $newSessionId);
 		
+		// a read of the marked id reads nothing: the document itself shows it stayed
+		$kept = $client->rawCommand('JSON.GET', self::PREFIX . ':' . $oldSessionId, '$.a');
+		
 		return (int)$renamed === -1
-			&& $session->get(['a']) === 1
+			&& $kept === '[1]'
 			&& $newExists === 0
 			&& $markTtl > 0
 			&& $markTtl <= 100000;
@@ -925,8 +933,8 @@ class RedisJson extends Test
 	
 	/**
 	 * The handler remembers a refusal by the retired mark that this request
-	 * met - a dropped write or a refused rename; reads do not check the
-	 * mark, so a request that only read reports nothing
+	 * met - a dropped write, a refused rename or a read that read nothing:
+	 * a request that only read reports it too
 	 */
 	public function theHandlerRemembersARefusalByTheMark(): bool
 	{
@@ -948,7 +956,7 @@ class RedisJson extends Test
 		$renamer->rename(bin2hex(random_bytes(16)));
 		
 		return $live === false
-			&& $reader->isRetired() === false
+			&& $reader->isRetired() === true
 			&& $writer->isRetired() === true
 			&& $renamer->isRetired() === true;
 	}
@@ -2392,7 +2400,8 @@ class RedisJson extends Test
 	 * found no document.
 	 * Falsify: stamp the activity set in session_touch whether or not the
 	 * document exists; leave out the stamp after a write that landed; keep
-	 * the stamp state in open(); keep it in rename() when nothing moved.
+	 * the touch state in open(); keep the stamp state in rename() when
+	 * nothing moved.
 	 */
 	public function anIdThatHoldsNothingIsNotCounted(): bool
 	{
@@ -2432,10 +2441,10 @@ class RedisJson extends Test
 		$fresh->open($freshId);
 		$fresh->set(['b'], 1);
 		
-		// a move that finds no document: it went away after the touch
+		// a move that finds no document: this request removed it after the touch
 		$moved = $this->session();
 		$moved->set(['a'], 1);
-		$client->del(self::PREFIX . ':' . $moved->getSessionId());
+		$moved->remove([]);
 		$movedId = bin2hex(random_bytes(16));
 		$movedAnything = $moved->rename($movedId);
 		$movedBefore = $counted($movedId);
