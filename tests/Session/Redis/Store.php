@@ -538,6 +538,56 @@ class Store extends Test
 	}
 	
 	/**
+	 * Runs $step with the test server at its memory limit (noeviction,
+	 * maxmemory 1) and restores both settings, each also when the one before
+	 * it threw
+	 *
+	 * @throws SkipException when the server refuses CONFIG
+	 */
+	protected function atTheMemoryLimit(
+		RedisClient $admin,
+		Closure $step,
+	): void
+	{
+		try
+		{
+			$limit = $admin->config('GET', 'maxmemory');
+			$policy = $admin->config('GET', 'maxmemory-policy');
+		}
+		catch(RedisException)
+		{
+			$limit = $policy = false;
+		}
+		if(is_array($limit) === false
+			|| is_array($policy) === false)
+		{
+			throw new SkipException('the server refuses CONFIG');
+		}
+		
+		try
+		{
+			if($admin->config('SET', 'maxmemory-policy', 'noeviction') !== true
+				|| $admin->config('SET', 'maxmemory', '1') !== true)
+			{
+				throw new SkipException('the server refuses CONFIG SET');
+			}
+			
+			$step();
+		}
+		finally
+		{
+			try
+			{
+				$admin->config('SET', 'maxmemory', (string)($limit['maxmemory'] ?? '0'));
+			}
+			finally
+			{
+				$admin->config('SET', 'maxmemory-policy', (string)($policy['maxmemory-policy'] ?? 'noeviction'));
+			}
+		}
+	}
+	
+	/**
 	 * A value of $containers maps, one inside the other
 	 */
 	protected function nested(
@@ -1203,6 +1253,152 @@ class Store extends Test
 			&& $store->get($newId, ['v']) === 1
 			&& $this->connection->getClient()->get($this->key($oldId, 'retired')) === $newId
 			&& $store->exists($oldId) === false;
+	}
+	
+	/**
+	 * RULE: an id change that the server refuses inside the move - here for
+	 * a user that may not RENAME - changes nothing: the call throws, the
+	 * document stays at the old id, which is not marked and still reads and
+	 * writes, and the new id holds nothing. Adds an ACL user to the server;
+	 * only where TESTS[EXCLUSIVE_SERVERS] allows it.
+	 * Falsify: set the old id's mark before the move in session_rename.
+	 */
+	public function anIdChangeThatMayNotMoveLeavesTheSessionWhereItWas(): bool
+	{
+		$admin = $this->exclusiveAdmin()->getClient();
+		$oldId = $this->id();
+		$newId = $this->id();
+		
+		// the libraries are loaded by a user that may load them
+		$this->store()->set($oldId, ['v'], 1);
+		
+		$user = 'tests-sessions-no-rename';
+		$password = bin2hex(random_bytes(8));
+		$connection = new Connection($this->connectionConfig);
+		$thrown = null;
+		try
+		{
+			$admin->rawCommand('ACL', 'SETUSER', $user, 'reset', 'on', '>' . $password, '~*', '&*', '+@all',
+				'-rename');
+			$connection->connect();
+			$connection->getClient()->auth([$user, $password]);
+			
+			try
+			{
+				$this->store(connection: $connection)->rename($oldId, $newId, seen: true);
+			}
+			catch(Exception|RedisException $exception)
+			{
+				$thrown = $exception;
+			}
+		}
+		finally
+		{
+			try
+			{
+				$connection->disconnect();
+				$admin->rawCommand('ACL', 'DELUSER', $user);
+			}
+			finally
+			{
+				$admin->close();
+			}
+		}
+		
+		$store = $this->store();
+		
+		return $thrown !== null
+			&& $this->exists($this->key($oldId, 'retired')) === false
+			&& $this->exists($this->key($newId)) === false
+			&& $store->get($oldId, ['v'], seen: true) === 1
+			&& $store->set($oldId, ['w'], 2, seen: true) === true;
+	}
+	
+	/**
+	 * RULE: an id change that a full server refuses is sent once: the
+	 * refusal is the server's answer, the move did not run, so it throws at
+	 * once instead of being asked again as a lost reply is, and the document
+	 * stays at the old id, unmarked. Fills the server's memory limit; only
+	 * where TESTS[EXCLUSIVE_SERVERS] allows it.
+	 * Falsify: count a RedisException that carries the server's error reply
+	 * as a lost reply in rename().
+	 */
+	public function anIdChangeAFullServerRefusesIsSentOnce(): bool
+	{
+		$admin = $this->exclusiveAdmin()->getClient();
+		$tries = 0;
+		$store = $this->spiedStore(
+			static function(string $function, array $keys, Closure $send) use (&$tries): mixed
+			{
+				if($function === 'session_rename')
+				{
+					$tries++;
+				}
+				
+				return $send();
+			},
+		);
+		$oldId = $this->id();
+		$newId = $this->id();
+		$store->set($oldId, ['v'], 1);
+		
+		$thrown = null;
+		try
+		{
+			$this->atTheMemoryLimit($admin, static function() use ($store, $oldId, $newId, &$thrown): void
+			{
+				try
+				{
+					$store->rename($oldId, $newId, seen: true);
+				}
+				catch(RedisException $exception)
+				{
+					$thrown = $exception;
+				}
+			});
+		}
+		finally
+		{
+			$admin->close();
+		}
+		
+		return $tries === 1
+			&& str_contains((string)$thrown?->getMessage(), 'OOM') === true
+			&& $store->get($oldId, ['v'], seen: true) === 1
+			&& $this->exists($this->key($oldId, 'retired')) === false
+			&& $this->exists($this->key($newId)) === false;
+	}
+	
+	/**
+	 * RULE: touch() says when the id is ended: $ended turns true for an id
+	 * whose retired mark exists, after a logout as after an id change, and
+	 * stays false for a live id and for an id nothing was stored under.
+	 * Falsify: answer an id with a mark in session_touch as one without a
+	 * document.
+	 */
+	public function touchSaysWhenTheIdIsEnded(): bool
+	{
+		$store = $this->store();
+		$liveId = $this->id();
+		$endedId = $this->id();
+		$movedId = $this->id();
+		$unknownId = $this->id();
+		foreach([$liveId, $endedId, $movedId] as $sessionId)
+		{
+			$store->set($sessionId, ['v'], 1);
+		}
+		$store->end($endedId, $this->activityKey());
+		$store->rename($movedId, $this->id());
+		
+		$answers = [];
+		foreach([$liveId, $endedId, $movedId, $unknownId] as $sessionId)
+		{
+			$ended = null;
+			$exists = $store->touch($sessionId, ended: $ended);
+			$answers[] = [$exists, $ended];
+		}
+		
+		return $answers === [[true, false], [false, true], [false, true], [false, false]];
 	}
 	
 	/**

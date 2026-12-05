@@ -14,6 +14,7 @@ use Ovos\Session\Redis\Store as RedisStore;
 use Ovos\Session\Store;
 use ArrayObject as BaseArrayObject;
 use Closure;
+use SensitiveParameter;
 use Throwable;
 use Redis as RedisClient;
 use RedisCluster as RedisClusterClient;
@@ -62,6 +63,10 @@ use function time;
  * A rename's mark holds the new id: a destroy() from a request still on
  * the old id ends the new id too, so a logout cannot lose to an id
  * regeneration that came first.
+ * An id that was ended before the request came is not the request's to
+ * use: arrive() tells it apart from one ended while the request runs, and
+ * replaceEnded() puts a fresh id in its place, as the service does while it
+ * can still send the cookie; the cookie goes out with the first write.
  *
  * The Redis work - keys, the Lua functions, the value locks and the value
  * encoding - is done by Session\Redis\Store for an explicit id; this class
@@ -185,6 +190,26 @@ class RedisJson
 	 */
 	protected bool $seen = false;
 	
+	/**
+	 * This request's touch found the bound id ended before the request had
+	 * seen its document: another request ended it before this one came (see
+	 * arrive())
+	 */
+	protected bool $endedBefore = false;
+	
+	/**
+	 * The ended id this request came with, when a fresh id took its place
+	 * (see replaceEnded()): destroy() ends what replaced it, as for a request
+	 * still on it
+	 */
+	protected ?string $replacedId = null;
+	
+	/**
+	 * Sends the cookie of the fresh id replaceEnded() bound, with the first
+	 * write of this request: true when it went out (see adopt())
+	 */
+	protected ?Closure $sendCookie = null;
+	
 	public function __construct(
 		Connection $connection,
 		Connection $queueConnection,
@@ -224,6 +249,7 @@ class RedisJson
 	 * riding on its first session operation
 	 */
 	public function open(
+		#[SensitiveParameter]
 		string $sessionId,
 	): static
 	{
@@ -232,6 +258,56 @@ class RedisJson
 		$this->seen = false;
 		$this->touched = false;
 		$this->unstamped = false;
+		$this->endedBefore = false;
+		$this->replacedId = null;
+		$this->sendCookie = null;
+		
+		return $this;
+	}
+	
+	/**
+	 * Runs this request's touch now instead of with its first session
+	 * operation, and answers whether the bound id was ended before this
+	 * request came: the touch found its retired mark while this request had
+	 * not seen its document. An id ended while the request runs is not: the
+	 * touch saw its document first. False without a connection
+	 */
+	public function arrive(): bool
+	{
+		$this->ensureOpen();
+		$this->touch();
+		
+		return $this->endedBefore;
+	}
+	
+	/**
+	 * Binds a fresh id in place of an id that arrive() found ended before
+	 * this request came, without I/O: the fresh id holds nothing yet and is
+	 * this request's own, so its first write creates the document. Nothing
+	 * leads from the ended id to the one that replaced it; only destroy()
+	 * still ends that one, as a logout from a request on the ended id does.
+	 * $sendCookie sends the fresh id's cookie and is called with the first
+	 * write (set(), increment(), append()), so a request that only reads
+	 * leaves the browser's cookie alone: a read sent alongside a login does
+	 * not put an empty id in place of the signed-in one
+	 */
+	public function replaceEnded(
+		#[SensitiveParameter]
+		string $sessionId,
+		#[SensitiveParameter]
+		?Closure $sendCookie = null,
+	): static
+	{
+		$this->ensureOpen();
+		$replacedId = (string)$this->sessionId;
+		
+		$this->open($sessionId);
+		$this->replacedId = $replacedId;
+		$this->sendCookie = $sendCookie;
+		
+		// a fresh id has no document to slide or stamp: its first write stamps it
+		$this->touched = true;
+		$this->unstamped = true;
 		
 		return $this;
 	}
@@ -423,6 +499,7 @@ class RedisJson
 	 */
 	public function update(
 		array $path,
+		#[SensitiveParameter]
 		Closure $updater,
 	): mixed
 	{
@@ -472,6 +549,8 @@ class RedisJson
 			throw new Exception(
 				'The session document root must be an array.');
 		}
+		
+		$this->adopt();
 		
 		// the touch runs once the value is encoded: a value the session cannot
 		// store is refused before anything is sent
@@ -549,6 +628,7 @@ class RedisJson
 		}
 		
 		$this->checkPaths([$path]);
+		$this->adopt();
 		$this->touch();
 		
 		$result = $this->store->increment((string)$this->sessionId, $path, $by, $this->seen);
@@ -589,6 +669,8 @@ class RedisJson
 			throw new Exception(
 				'The session document root cannot be appended to.');
 		}
+		
+		$this->adopt();
 		
 		// the touch runs once the entry is encoded, as in set()
 		$length = $this->store->append((string)$this->sessionId, $path, $value, $limit, $this->touch(...), $this->seen);
@@ -724,8 +806,9 @@ class RedisJson
 	 * that held nothing, neither a document nor a mark, is not marked. When
 	 * another request had already moved the session to a new id, that id
 	 * is ended the same way, marked even while it holds nothing, and the id
-	 * after it, up to SUCCESSOR_STEPS; without $followSuccessors only the
-	 * own id ends
+	 * after it, up to SUCCESSOR_STEPS; so are the ids that replaced the
+	 * ended id this request came with, when a fresh id took its place (see
+	 * replaceEnded()). Without $followSuccessors only the own id ends
 	 *
 	 * @throws Exception when the own id could not be ended, also when Redis
 	 *         cannot be reached
@@ -739,17 +822,26 @@ class RedisJson
 		
 		// the own id first: once it is marked, no rename of it can succeed,
 		// so the new id its mark names now is the only one there will be
-		$successor = $this->retire((string)$this->sessionId);
+		$successors = [$this->retire((string)$this->sessionId)];
 		if($followSuccessors === false)
 		{
 			return;
 		}
 		
+		// the ended id this request came with names where its session went
+		if($this->replacedId !== null)
+		{
+			$successors[] = $this->retire($this->replacedId);
+		}
+		
 		// each step marks the next id and reads where it went in one call: a
 		// rename of that id either came first and is followed, or is refused
-		for($step = 0; $step < self::SUCCESSOR_STEPS && $successor !== null; $step++)
+		foreach($successors as $successor)
 		{
-			$successor = $this->retire($successor);
+			for($step = 0; $step < self::SUCCESSOR_STEPS && $successor !== null; $step++)
+			{
+				$successor = $this->retire($successor);
+			}
 		}
 	}
 	
@@ -772,6 +864,7 @@ class RedisJson
 	 *         run and the old id be ended
 	 */
 	public function rename(
+		#[SensitiveParameter]
 		string $newSessionId,
 		bool $deleteOld = true,
 	): bool
@@ -802,6 +895,8 @@ class RedisJson
 		$this->retired = false;
 		$this->seen = $moved === 1;
 		$this->unstamped = $moved === 0;
+		// the caller sends the new id's cookie
+		$this->sendCookie = null;
 		
 		return $moved === 1;
 	}
@@ -823,6 +918,7 @@ class RedisJson
 	 * @throws Exception when the call failed: the id may not be ended
 	 */
 	protected function retire(
+		#[SensitiveParameter]
 		string $sessionId,
 	): ?string
 	{
@@ -834,7 +930,9 @@ class RedisJson
 	
 	/**
 	 * Slides the session expiration and stamps the activity sorted set,
-	 * once per request, riding on the first session operation
+	 * once per request, riding on the first session operation or on
+	 * arrive(); a retired mark it meets before this request saw the document
+	 * was set before the request came
 	 */
 	protected function touch(): void
 	{
@@ -858,7 +956,9 @@ class RedisJson
 			trimBefore: random_int(1, 100) === 100
 				? time() - $this->store->getLifetime()
 				: null,
+			ended: $ended,
 		);
+		$this->endedBefore = $ended === true && $this->seen === false;
 		$this->unstamped = $exists === false;
 		$this->seen = $this->seen || $exists;
 	}
@@ -920,6 +1020,29 @@ class RedisJson
 	): void
 	{
 		$this->append([self::KEY_JOURNEY], $entry, $this->journeyLimit);
+	}
+	
+	/**
+	 * Before the first write on the fresh id replaceEnded() bound: its cookie
+	 * goes out now. When it cannot, the headers being sent, the browser would
+	 * never learn the fresh id, so the request goes back to the ended id it
+	 * came with, where its writes are dropped
+	 */
+	protected function adopt(): void
+	{
+		if($this->sendCookie === null)
+		{
+			return;
+		}
+		
+		$sendCookie = $this->sendCookie;
+		$this->sendCookie = null;
+		if($sendCookie() === true)
+		{
+			return;
+		}
+		
+		$this->open((string)$this->replacedId);
 	}
 	
 	protected function ensureOpen(): void

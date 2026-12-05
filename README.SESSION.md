@@ -59,9 +59,11 @@ Request C → get('basket.products')       → waits (Pub/Sub) only for THAT val
 | `<prefix>:activity` | sorted set `sid → last activity` (active-user counting) |
 
 Session ids are 32 hex chars (`random_bytes(16)`); a well-formed cookie id
-is accepted as-is (matching `session.use_strict_mode = 0` behavior) -
-call `regenerateId()` on login/privilege changes, exactly as with native
-sessions.
+is accepted as-is (matching `session.use_strict_mode = 0` behavior), except
+an id another request has ended while its retired mark exists: the request
+goes on on a fresh id, whose cookie its first write sends, as strict mode
+replaces an unknown id (see the ended ids under the path API). Call `regenerateId()`
+on login/privilege changes, exactly as with native sessions.
 
 Reserved document keys: `__meta` (`{created: <unix>}`, stamped atomically
 on first write) and `__journey` (the timeline, see below). Everything else
@@ -203,10 +205,24 @@ A write never passes for done when it did not happen. It throws an
   library could not be loaded.
 
 An error phpredis raises itself - `OOM` at the memory limit, a read
-timeout - arrives as its `RedisException` instead. A write to an ended id is still dropped without
+timeout - arrives as a `RedisException` instead. A write to an ended id is still dropped without
 an exception (see below). A call that took the connection's read timeout
 closes the connection, so its late reply is never read as the next
 call's answer.
+
+Session ids stay out of stack traces, also with
+`zend.exception_ignore_args = 0`, which keeps the arguments of each call
+in a trace: every parameter of the store, the handler and the session
+lock that holds an id, a key, a script's arguments or a closure over them
+is marked `#[\SensitiveParameter]`. A `RedisException` (or
+`RedisClusterException`) from the session store is a copy of phpredis'
+own, of the same class, message and code, made in a frame that holds no
+id, and without the original as its previous exception, whose frames hold
+the keys. A lock call that fails is logged, not thrown, and the session
+lock logs such a copy made without the arguments of any frame: the lock
+methods it takes from the cache's MemoLock hold the lock id unmarked. A
+subclass that overrides one of the marked methods marks its parameters
+again: PHP does not carry the attribute over to an override.
 
 Lifecycle, handler-agnostic like the rest of the path API:
 
@@ -230,7 +246,8 @@ document that is gone for a session that ended, also after the five
 minutes: its writes are dropped, none of them creates the document
 again, and its reads read nothing. Only an id the request issued itself
 gets a new document: a new visitor's id with its first write, the new id
-of `regenerateId()`, the fresh id of `destroy()` or `startFresh()`. A
+of `regenerateId()`, the fresh id of `destroy()` or `startFresh()`, the
+fresh id that took the place of an ended cookie id (see below). A
 request that removes the whole session itself (`remove('')`) starts it
 again with its next write.
 
@@ -260,11 +277,37 @@ finds its id ended (`isRetired()`): it continues on a fresh, empty id and
 leaves the id that replaced the ended one alone, because that one belongs
 to the request that won. `destroy()` there would sign that request out.
 
-A request on an id that another request ended (one that was still running
-then, or a later one from a browser that still holds the id) is in this
-position while the mark exists. A request that had seen the session's
-document stays in it after the mark has expired; for any other request
-the id is an unused id again then. In this position a request:
+A request that comes with an id another request ended before it came - a
+browser that still holds the cookie because the answer to its logout or
+its login never reached it, or a second tab - goes on on a fresh, empty
+id. The service starts the session with its first call, and for a cookie
+id that start runs the request's touch at once (the touch the call makes
+anyway): when it finds the id's retired mark, the service binds a fresh
+id before the call runs, and the request's first write (`set()`,
+`increment()`, `append()`, an `update()`, the journey's record) sends its
+cookie. A request that only reads sends no cookie and leaves the browser's
+as it is, so a read the browser sent alongside a login, which comes after
+the login moved the session, does not put an empty id in place of the
+signed-in one. The request reads nothing, its writes land on the fresh id
+and stay, and `isRetired()` is `false`. The mark is never followed: the id that replaced the ended one
+is not read, written or sent, so a cookie a logout or an id change left
+behind reaches nothing of the session that went on; only a `destroy()`
+from that request still ends it, as a logout from a request on the old id
+does. Once the mark has expired, the id is an unused id, and a request
+with it starts there as on any new id.
+
+The handler does not switch ids by itself, because it never sends a
+cookie: the service asks it (`RedisJson::arrive()`) and binds the fresh id
+with the call that sends its cookie (`RedisJson::replaceEnded()`), and code
+that drives the handler without the service makes these two calls itself.
+A request whose session starts after its headers are sent cannot send a
+cookie and stays on the ended id; so does one whose first write comes after
+them, and its writes are dropped.
+
+That request, and a request on an id that another request ended while it
+ran, is in this position while the mark exists. A request that had seen
+the session's document stays in it after the mark has expired. In this
+position a request:
 
 - reads nothing: the data was deleted or moved to the new id;
 - has its writes dropped;
@@ -275,8 +318,10 @@ the id is an unused id again then. In this position a request:
   was dropped because the id was ended, or `regenerateId()` was refused.
   It tells only what this request has met and asks Redis nothing; under
   `php` it is always `false`;
-- gets a fresh, empty, usable id only from `destroy()`, for example
-  before an explicit login.
+- gets a fresh, empty, usable id from `startFresh()` (a login) or
+  `destroy()` (a logout), not by itself: when `isRetired()` is `true` and
+  the request still has something to keep, the application calls one of
+  them (see Login under Use cases).
 
 Under `json`, `regenerateId()` returns `false` for three reasons: there is
 no json handler (on the CLI), the headers are already sent, or the id has
@@ -295,22 +340,33 @@ leaves the count, the new id of a moved session enters it. Nothing
 follows that call, so once it has run, `regenerateId()` answers `true`
 and sends the new id in the cookie. When the session Redis cannot be
 reached, or the call fails, `regenerateId()` throws instead of answering:
-the request keeps its old id and no cookie is sent. Without a reply -
-a read timeout, a connection lost while the call ran - the move may have
-run all the same, so it is asked again, at most twice: the old id's mark
-names the new id, and the move answers a second run as it answered the
-first. Only when no try gets a reply does
-`regenerateId()` throw; the old id may be ended then, and the browser
-keeps it until a request on it calls `startFresh()` or `destroy()`.
+the request keeps its old id and no cookie is sent. An error reply is an
+answer, and the move is not asked again after one, also when phpredis
+raises it as a `RedisException`: at the memory limit (`OOM`) the server
+refuses the call whole. In
+the call the move comes before every other write, so a server that
+refuses its `RENAME` (an ACL user without it, a renamed command) leaves the
+session on its old id, unmarked. Without a reply - a read timeout, a
+connection lost while the call ran - the move may have run all the same,
+so it is asked again, at most twice: the old id's mark names the new id,
+and the move answers a second run as it answered the first. Only when no
+try gets a reply does `regenerateId()` throw; the old id may be ended
+then, and the browser keeps it: its next request goes on on a fresh id
+(see above), and this request can call `startFresh()` or `destroy()`.
 
 What the mark cannot do:
 
 - After the headers are sent, `destroy()` still deletes the data but
-  cannot send the new id. The browser stays on the ended id, and its
-  writes are dropped until the mark expires.
+  cannot send the new id. The browser stays on the ended id; its next
+  request goes on on a fresh, empty id, unless that request starts its
+  session after its own headers are sent.
 - With `session.cookie_lifetime` above 0 the cookie is sent again on every
   request. A request that started before a logout and answers after it
   puts the ended id back into the browser, with the same result.
+- A request that comes with the old cookie of an id change and writes,
+  while the response that carries the new id is still on its way, sends
+  the cookie of a fresh id; when its response arrives last, the browser
+  holds that fresh, empty id. A request that only reads sends no cookie.
 - The mark is a key with a lifetime, far shorter than a session's. Under
   the `volatile-ttl` eviction policy Redis evicts it before the sessions:
   the id then takes writes again, and a logout no longer finds the new id.
@@ -472,9 +528,10 @@ said about locks, round trips and ended ids applies to `json`.
 
 ### Login
 
-Change the id first, then store who signed in. A request whose id another
-request has ended (a logout in a second tab) cannot take a new id; it
-starts on a fresh one:
+Change the id first, then store who signed in. A browser that comes with
+an ended id is on a fresh one already when the session starts. A request
+whose id another request ends while it runs (a logout in a second tab)
+cannot take a new id; it starts on a fresh one:
 
 ```php
 if($session->regenerateId() === false && $session->isRetired())
@@ -735,7 +792,7 @@ $signedIn = $session->index()?->count('@authenticated:{true}');
 | a write that reached no server: no connection, the function library not loaded | `Ovos\Exception`, nothing changed |
 | a write under a lock of this request, on the path or above it, that ran out | `Ovos\Exception`, nothing changed |
 | two paths of one `getMany()` that share a key of the answer | `Ovos\Exception`, nothing read |
-| the memory limit (`OOM`), a read timeout | phpredis' `RedisException` |
+| the memory limit (`OOM`), a read timeout | a copy of phpredis' `RedisException`, without its trace (see above) |
 | a logout or an id change that could not be done | an exception, never a silent success |
 | a write to an id that another request ended | no exception: the write is dropped, `increment()` and `append()` return `null`, `isRetired()` turns `true` |
 | a read of an id that another request ended | no exception: the read reads nothing (`null`, `false` from `has()`), `isRetired()` turns `true` |
@@ -833,8 +890,10 @@ touch of a request (`session_touch`) and the release of a lock run there
 (the functions carry `allow-oom`, and the libraries must have been loaded
 before the limit was reached), and so do the reads (they write nothing);
 writes that add values are refused: `set()`, `increment()` and
-`append()` throw phpredis' `RedisException` (`OOM`), and so does
-`regenerateId()`, whose move writes the mark. What runs there grows
+`append()` throw a `RedisException` (`OOM`), and so does
+`regenerateId()`, whose move writes the mark: the server refuses the move
+whole, the session stays on its old id and the move is not asked again.
+What runs there grows
 nothing for an id without a document: its
 touch stamps no activity, and ending it writes no mark - except for an id
 a regeneration's mark names, at most one mark for each such mark. With

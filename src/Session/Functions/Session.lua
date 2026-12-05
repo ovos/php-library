@@ -510,20 +510,23 @@ redis.register_function
 }
 
 -- Moves a session document to a new id (session id regeneration); with a
--- third key, the old id's retired mark is set first, whether or not there
--- is a document to move. The mark holds the new id (the third argument),
--- so that ending the old id later can end the new one too; a caller that
--- passes no new id gets '1', which names no id. When that mark already
--- exists, another request has ended the old id: nothing is moved or
--- created and -1 is returned; so it is for a caller that has seen the old
--- document (the sixth argument '1') once that document is gone. With a
--- fourth key, the activity set, the old id leaves it and the new id of a
--- moved document is stamped into it in the same step: nothing is left to
--- do once the move is done, and no logout can come between the move and
--- the stamp. Asked again with the same new id, after its reply was lost,
--- it finds the mark naming that id and answers as its first run did: 1
--- when the new document is there, 0 when there was nothing to move, -1
--- for a caller that has seen the document and finds it gone since
+-- third key, the old id's retired mark is set in the same step, whether or
+-- not there is a document to move. The mark holds the new id (the third
+-- argument), so that ending the old id later can end the new one too; a
+-- caller that passes no new id gets '1', which names no id. When that mark
+-- already exists, another request has ended the old id: nothing is moved
+-- or created and -1 is returned; so it is for a caller that has seen the
+-- old document (the sixth argument '1') once that document is gone. The
+-- move comes before every other write: a server that refuses the RENAME
+-- (a user without it, a renamed command) fails the step before anything
+-- changed, and the session stays on the old id, unmarked. With a fourth
+-- key, the activity set, the old id leaves it and the new id of a moved
+-- document is stamped into it in the same step: nothing is left to do
+-- once the move is done, and no logout can come between the move and the
+-- stamp. Asked again with the same new id, after its reply was lost, it
+-- finds the mark naming that id and answers as its first run did: 1 when
+-- the new document is there, 0 when there was nothing to move, -1 for a
+-- caller that has seen the document and finds it gone since
 -- Multi-key: on a Redis Cluster all keys must share a hash slot
 -- keys: [old document, new document, retired mark?, activity?]
 -- args: [ttl_ms, retired_ms?, new_id?, now?, old_id?, seen?]
@@ -548,26 +551,27 @@ local function session_rename(keys, args)
 		if session_ended({old_key, keys[3]}, args[6]) then
 			return -1
 		end
+	end
 
+	-- the move first: a refused RENAME must find nothing changed yet
+	local moved = redis.call('EXISTS', old_key)
+	if moved == 1 then
+		redis.call('RENAME', old_key, new_key)
+		redis.call('PEXPIRE', new_key, ttl_ms)
+	end
+
+	if keys[3] then
 		redis.call('SET', keys[3], args[3] or '1', 'PX', args[2])
 	end
 
 	if keys[4] then
 		redis.call('ZREM', keys[4], args[5])
+		if moved == 1 then
+			redis.call('ZADD', keys[4], args[4], args[3])
+		end
 	end
 
-	if redis.call('EXISTS', old_key) == 0 then
-		return 0
-	end
-
-	redis.call('RENAME', old_key, new_key)
-	redis.call('PEXPIRE', new_key, ttl_ms)
-
-	if keys[4] then
-		redis.call('ZADD', keys[4], args[4], args[3])
-	end
-
-	return 1
+	return moved
 end
 redis.register_function('[prefix]session_rename', session_rename)
 
@@ -638,20 +642,26 @@ redis.register_function
 -- not ended: an id without a document adds nothing, so a stream of new
 -- cookie ids grows no memory, and the retired mark keeps a late request
 -- from putting an ended id back. A trim time drops the members not stamped
--- since. Returns 1 when the document exists, 0 when it does not
+-- since. Returns 1 when the document exists, 0 when it does not, -1 when
+-- the id is ended: its retired mark exists
 -- keys: [document, retired mark, activity?]
 -- args: [ttl_ms, now, session_id, trim_before ('' for none)]
 -- allow-oom: every request touches, also at the memory limit
 local function session_touch(keys, args)
 	local exists = redis.call('PEXPIRE', keys[1], args[1])
+	local ended = redis.call('EXISTS', keys[2]) == 1
 
 	if keys[3] then
-		if exists == 1 and redis.call('EXISTS', keys[2]) == 0 then
+		if exists == 1 and not ended then
 			redis.call('ZADD', keys[3], args[2], args[3])
 		end
 		if args[4] ~= '' then
 			redis.call('ZREMRANGEBYSCORE', keys[3], '0', args[4])
 		end
+	end
+
+	if ended then
+		return -1
 	end
 
 	return exists

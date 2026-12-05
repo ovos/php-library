@@ -7,7 +7,13 @@ use Ovos\ArrayObject;
 use Ovos\Cache\MemoLock\Redis as MemoLock;
 use Ovos\Connection\RedisCommon as Connection;
 use Override;
+use RedisClusterException;
+use RedisException;
+use SensitiveParameter;
+use Throwable;
 
+use function ini_get;
+use function ini_set;
 use function preg_match;
 use function sprintf;
 use function str_starts_with;
@@ -19,8 +25,9 @@ use function substr;
  *
  * The value locks of the json session. A lock id holds the session id (see
  * Store::lockId()), and a session id is as good as the sign-in it carries:
- * the debug log names the lock by its path, without a backtrace, and the
- * slow log keeps a lock call's function and time only.
+ * the debug log names the lock by its path, without a backtrace, the slow
+ * log keeps a lock call's function and time only, and a failed call is
+ * logged as a copy whose frames keep no arguments.
  */
 class Lock extends MemoLock
 {
@@ -64,11 +71,47 @@ class Lock extends MemoLock
 	}
 	
 	/**
+	 * The client raises its exception in its own frame, whose arguments hold
+	 * the lock key and so the session id, and the frames above it hold the
+	 * lock id: the log gets a copy of the same class, message and code made
+	 * with no frame's arguments, without the original as previous. Any other
+	 * throwable is logged as it is
+	 */
+	#[Override]
+	protected function logFailure(
+		#[SensitiveParameter]
+		Throwable $throwable,
+	): void
+	{
+		if(($throwable instanceof RedisException || $throwable instanceof RedisClusterException) === false)
+		{
+			parent::logFailure($throwable);
+			
+			return;
+		}
+		
+		// a trace takes the arguments as this setting stands when it is made
+		$ignoreArgs = ini_get('zend.exception_ignore_args');
+		ini_set('zend.exception_ignore_args', '1');
+		try
+		{
+			$copy = new ($throwable::class)($throwable->getMessage(), $throwable->getCode());
+		}
+		finally
+		{
+			ini_set('zend.exception_ignore_args', $ignoreArgs === false ? '0' : $ignoreArgs);
+		}
+		
+		parent::logFailure($copy);
+	}
+	
+	/**
 	 * The lock by its path: the session lock of "basket.items", of the root,
 	 * or only "a session lock" for an id of another shape
 	 */
 	#[Override]
 	protected function describe(
+		#[SensitiveParameter]
 		string $id,
 	): string
 	{

@@ -146,6 +146,17 @@ class Redis extends MemoLock
 		return $id;
 	}
 	
+	/**
+	 * Logs a lock call that failed, on the connection's logger; a subclass
+	 * whose ids carry what must not reach a log logs another form of it
+	 */
+	protected function logFailure(
+		Throwable $throwable,
+	): void
+	{
+		$this->connection->log($throwable);
+	}
+	
 	#[Override]
 	public function getQueueLockTtlMs(): int
 	{
@@ -202,7 +213,7 @@ class Redis extends MemoLock
 		{
 			// a failure to lock must not break the host application: the keys
 			// are computed here, unlocked
-			$this->connection->log($exception);
+			$this->logFailure($exception);
 			
 			return [$ids, []];
 		}
@@ -304,7 +315,7 @@ class Redis extends MemoLock
 		}
 		catch(RedisException|RedisClusterException $exception)
 		{
-			$this->connection->log($exception);
+			$this->logFailure($exception);
 			
 			return true;
 		}
@@ -402,7 +413,7 @@ class Redis extends MemoLock
 		catch(Throwable $throwable)
 		{
 			// as releaseActiveLock(): the locks expire on their PX TTL anyway
-			$this->connection->log($throwable);
+			$this->logFailure($throwable);
 			$replies = null;
 		}
 		
@@ -493,7 +504,7 @@ class Redis extends MemoLock
 		}
 		catch(RedisException|RedisClusterException $exception)
 		{
-			$this->connection->log($exception);
+			$this->logFailure($exception);
 			
 			return $this->invoker->invoke($resolver);
 		}
@@ -531,7 +542,7 @@ class Redis extends MemoLock
 			}
 			catch(RedisException|RedisClusterException $exception)
 			{
-				$this->connection->log($exception);
+				$this->logFailure($exception);
 			}
 			
 			if($remainingMs === -2 || $remainingMs === false)
@@ -598,7 +609,7 @@ class Redis extends MemoLock
 			}
 			catch(RedisException|RedisClusterException $exception)
 			{
-				$this->connection->log($exception);
+				$this->logFailure($exception);
 				
 				return $this->invoker->invoke($resolver);
 			}
@@ -776,7 +787,7 @@ class Redis extends MemoLock
 		}
 		catch(RedisException|RedisClusterException $exception)
 		{
-			$this->connection->log($exception);
+			$this->logFailure($exception);
 			
 			return null;
 		}
@@ -833,7 +844,7 @@ class Redis extends MemoLock
 			}
 			catch(RedisException|RedisClusterException $exception)
 			{
-				$this->connection->log($exception);
+				$this->logFailure($exception);
 				
 				return true;
 			}
@@ -916,7 +927,7 @@ class Redis extends MemoLock
 			// a release failure must not break a request whose write
 			// succeeded, whatever threw (a converted warning too); the lock
 			// expires on its PX TTL anyway
-			$this->connection->log($throwable);
+			$this->logFailure($throwable);
 			
 			return false;
 		}
@@ -960,7 +971,7 @@ class Redis extends MemoLock
 		{
 			// any failure to load leaves the release to releaseActiveLock(),
 			// never fails the caller's write
-			$this->connection->log($throwable);
+			$this->logFailure($throwable);
 			
 			return null;
 		}
@@ -1016,7 +1027,7 @@ class Redis extends MemoLock
 		}
 		catch(RedisException|RedisClusterException $exception)
 		{
-			$this->connection->log($exception);
+			$this->logFailure($exception);
 			
 			return false;
 		}
@@ -1059,7 +1070,7 @@ class Redis extends MemoLock
 		}
 		catch(RedisException|RedisClusterException $exception)
 		{
-			$this->connection->log($exception);
+			$this->logFailure($exception);
 		}
 	}
 	
@@ -1084,7 +1095,7 @@ class Redis extends MemoLock
 		}
 		catch(RedisException|RedisClusterException $exception)
 		{
-			$this->connection->log($exception);
+			$this->logFailure($exception);
 			
 			return null;
 		}
@@ -1137,7 +1148,7 @@ class Redis extends MemoLock
 		}
 		catch(RedisException $exception)
 		{
-			$this->connection->log($exception);
+			$this->logFailure($exception);
 		}
 	}
 	
@@ -1162,7 +1173,7 @@ class Redis extends MemoLock
 		}
 		catch(RedisException|RedisClusterException $exception)
 		{
-			$this->connection->log($exception);
+			$this->logFailure($exception);
 		}
 	}
 	
@@ -1202,7 +1213,7 @@ class Redis extends MemoLock
 		}
 		catch(RedisException $exception)
 		{
-			$this->connection->log($exception);
+			$this->logFailure($exception);
 		}
 	}
 	
@@ -1241,7 +1252,7 @@ class Redis extends MemoLock
 		}
 		catch(RedisException $exception)
 		{
-			$this->connection->log($exception);
+			$this->logFailure($exception);
 			
 			return [];
 		}
@@ -1289,7 +1300,7 @@ class Redis extends MemoLock
 		}
 		catch(RedisException|RedisClusterException $exception)
 		{
-			$this->connection->log($exception);
+			$this->logFailure($exception);
 			
 			return false;
 		}

@@ -835,6 +835,237 @@ class RetiredId extends Test
 	}
 	
 	/**
+	 * RULE: a request that comes with an id another request ended before it
+	 * - a logout, or an id change whose response never reached the browser -
+	 * goes on on a fresh, empty id: the response's cookie carries it, its
+	 * writes land there and isRetired() stays false, whether its first call
+	 * reads, writes or appends; with the journey on, its record lands there
+	 * too. Nothing leads to the id that replaced the ended one: the request
+	 * reads none of that session and writes nothing into it, and the ended id
+	 * stays as it was. The control: a request whose id is ended while it
+	 * runs has its writes dropped and takes no new id.
+	 * Falsify: leave the ended id bound in startJson().
+	 */
+	public function aRequestThatComesWithAnEndedIdGoesOnOnAFreshOne(): bool
+	{
+		$client = $this->connection->getClient();
+		$firstCalls = [
+			'get' => static fn(SessionService $service): mixed => $service->get('user'),
+			'set' => static fn(SessionService $service): mixed => $service->set('csrf', 't'),
+			'append' => static fn(SessionService $service): mixed => $service->append('recent', 7),
+		];
+		
+		foreach(['logout', 'moved'] as $ending)
+		{
+			foreach($firstCalls as $first => $call)
+			{
+				foreach([false, true] as $journey)
+				{
+					$endedId = $this->sessionId();
+					$this->handler($endedId)->set(['user'], ['id' => 42]);
+					$movedId = null;
+					if($ending === 'logout')
+					{
+						$this->handler($endedId)->destroy();
+					}
+					else
+					{
+						$movedId = $this->sessionId();
+						$this->handler($endedId)->rename($movedId);
+					}
+					$mark = $client->get(self::PREFIX . ':' . $endedId . ':retired');
+					
+					$session = $journey === true
+						? ['journey' => ['requests' => true]]
+						: [];
+					$service = $this->service(session: $session)->asHttp($endedId);
+					$call($service);
+					$service->set('csrf', 't');
+					$freshId = (string)$service->getId();
+					$this->ids[] = $freshId;
+					$fresh = $this->handler($freshId);
+					
+					// the session the ended id moved to holds what it held and nothing more
+					$movedKept = $movedId === null
+						|| ($this->handler($movedId)->get(['user']) === ['id' => 42]
+							&& $this->handler($movedId)->get(['csrf']) === null);
+					
+					if($freshId === $endedId
+						|| $freshId === $movedId
+						|| $service->cookies !== [$freshId]
+						|| $service->isRetired() === true
+						|| $service->get('user') !== null
+						|| $fresh->get(['csrf']) !== 't'
+						|| ($first === 'append' && $fresh->get(['recent']) !== [7])
+						|| count($fresh->getJourney()) !== ($journey === true ? 1 : 0)
+						|| $this->handler($endedId)->exists() === true
+						|| $client->get(self::PREFIX . ':' . $endedId . ':retired') !== $mark
+						|| $movedKept === false)
+					{
+						return false;
+					}
+				}
+			}
+		}
+		
+		// the control: the id ends while the request runs
+		$runningId = $this->sessionId();
+		$this->handler($runningId)->set(['user'], ['id' => 42]);
+		$running = $this->service()->asHttp($runningId);
+		$read = $running->get('user');
+		$this->handler($runningId)->destroy();
+		$running->set('csrf', 't');
+		
+		return $read === ['id' => 42]
+			&& $running->getId() === $runningId
+			&& $running->cookies === []
+			&& $running->isRetired() === true
+			&& $this->handler($runningId)->exists() === false;
+	}
+	
+	/**
+	 * RULE: a browser that never got the response of its login still holds
+	 * the old cookie, and the login form it loads signs in on the first
+	 * submit: the form's token lands on a fresh id, the submit comes with
+	 * that id's cookie, finds the token and takes a new id for the sign-in.
+	 * The session the lost response carried stays as it was.
+	 * Falsify: leave the ended id bound in startJson().
+	 */
+	public function aLoginFormLoadedWithAnEndedCookieSignsInOnTheFirstTry(): bool
+	{
+		// the login whose response was lost moved the session to a new id
+		$oldId = $this->sessionId();
+		$this->handler($oldId)->set(['csrf'], 'first');
+		$lostId = $this->sessionId();
+		$this->handler($oldId)->rename($lostId);
+		$this->handler($lostId)->set(['user'], ['id' => 42]);
+		
+		$form = $this->service()->asHttp($oldId);
+		$form->set('csrf', 'second');
+		$formId = (string)$form->getId();
+		
+		$submit = $this->service()->asHttp($formId);
+		$token = $submit->get('csrf');
+		$signedIn = $submit->regenerateId();
+		$submit->set('user', ['id' => 7]);
+		$signedInId = (string)$submit->getId();
+		
+		return $token === 'second'
+			&& $form->cookies === [$formId]
+			&& $signedIn === true
+			&& $signedInId !== $formId
+			&& $submit->cookies === [$signedInId]
+			&& $this->handler($signedInId)->get(['user']) === ['id' => 7]
+			&& $this->handler($lostId)->get(['user']) === ['id' => 42]
+			&& $this->handler($lostId)->get(['csrf']) === 'first';
+	}
+	
+	/**
+	 * RULE: a request that comes with an ended id and only reads sends no
+	 * cookie: it reads nothing, isRetired() stays false and the browser keeps
+	 * the cookie it has. A poll the browser sent with the old cookie while
+	 * the response of its login was on its way, and that came after the login
+	 * moved the session, cannot put an empty id in place of the signed-in
+	 * one. A request on that cookie that writes sends the fresh id's cookie
+	 * with its first write.
+	 * Falsify: send the fresh id's cookie in startJson(), not with the first
+	 * write.
+	 */
+	public function aReadWithAnEndedCookieLeavesTheCookieAlone(): bool
+	{
+		// the login moved the session; its response, with the new id, is on its way
+		$oldId = $this->sessionId();
+		$this->handler($oldId)->set(['csrf'], 't');
+		$signedInId = $this->sessionId();
+		$this->handler($oldId)->rename($signedInId);
+		$this->handler($signedInId)->set(['user'], ['id' => 42]);
+		
+		$poll = $this->service()->asHttp($oldId);
+		$user = $poll->get('user');
+		$token = $poll->has('csrf');
+		
+		$writer = $this->service()->asHttp($oldId);
+		$read = $writer->get('user');
+		$beforeTheWrite = $writer->cookies;
+		$writer->set('seen', 1);
+		$freshId = (string)$writer->getId();
+		$this->ids[] = $freshId;
+		
+		return $user === null
+			&& $token === false
+			&& $poll->cookies === []
+			&& $poll->isRetired() === false
+			&& $read === null
+			&& $beforeTheWrite === []
+			&& $freshId !== $oldId
+			&& $freshId !== $signedInId
+			&& $writer->cookies === [$freshId]
+			&& $this->handler($freshId)->get(['seen']) === 1
+			&& $this->handler($signedInId)->get(['user']) === ['id' => 42]
+			&& $this->handler($signedInId)->get(['seen']) === null;
+	}
+	
+	/**
+	 * RULE: a login that comes with an ended cookie reads nothing, takes a
+	 * new id with regenerateId() and stores the user there: the response
+	 * carries the new id's cookie alone, never the one of the fresh id the
+	 * request was bound to before, which would put an empty id in its place.
+	 * Falsify: keep the fresh id's cookie due in the handler's rename().
+	 */
+	public function aLoginThatComesWithAnEndedCookieSendsOnlyItsNewId(): bool
+	{
+		$oldId = $this->sessionId();
+		$this->handler($oldId)->set(['user'], ['id' => 42]);
+		$this->handler($oldId)->destroy();
+		
+		$login = $this->service()->asHttp($oldId);
+		$token = $login->get('csrf');
+		$signedIn = $login->regenerateId();
+		$login->set('user', ['id' => 7]);
+		$signedInId = (string)$login->getId();
+		$this->ids[] = $signedInId;
+		
+		return $token === null
+			&& $signedIn === true
+			&& $signedInId !== $oldId
+			&& $login->cookies === [$signedInId]
+			&& $login->isRetired() === false
+			&& $this->handler($signedInId)->get(['user']) === ['id' => 7];
+	}
+	
+	/**
+	 * RULE: a logout that comes with the old cookie of an id change still
+	 * ends the session the old id moved to, within the mark's five minutes,
+	 * as one from a request still on the old id does: the request goes on on
+	 * a fresh id of its own, and the moved session's document is gone and its
+	 * writes are dropped.
+	 * Falsify: leave out the id this request came with in the handler's
+	 * destroy().
+	 */
+	public function aLogoutWithAnEndedCookieEndsTheIdThatReplacedIt(): bool
+	{
+		$oldId = $this->sessionId();
+		$this->handler($oldId)->set(['user'], ['id' => 42]);
+		$movedId = $this->sessionId();
+		$this->handler($oldId)->rename($movedId);
+		
+		$service = $this->service()->asHttp($oldId);
+		$read = $service->get('user');
+		$service->destroy();
+		$freshId = (string)$service->getId();
+		
+		$moved = $this->handler($movedId);
+		$moved->set(['b'], 2);
+		
+		return $read === null
+			&& $freshId !== $oldId
+			&& $freshId !== $movedId
+			&& ($service->cookies[count($service->cookies) - 1] ?? null) === $freshId
+			&& $moved->exists() === false
+			&& $moved->isRetired() === true;
+	}
+	
+	/**
 	 * A logged-in session that a service opened by a read, then ended by
 	 * another request; with $expired its retired mark is gone too, as after
 	 * its five minutes: [the service, the id]

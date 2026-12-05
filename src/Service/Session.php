@@ -315,8 +315,8 @@ class Session extends Service
 	 * Moves the session to a fresh id and sends that id in the cookie.
 	 * Under json it answers false and sends no cookie when another request
 	 * has already ended the id (logout, or a regeneration of its own):
-	 * such a request keeps its id and isRetired() turns true; only
-	 * destroy() gives it a new one. When the session store cannot be
+	 * such a request keeps its id and isRetired() turns true; startFresh()
+	 * or destroy() gives it a new one. When the session store cannot be
 	 * reached or the move fails, it throws: the request keeps its id and no
 	 * cookie is sent. The move is the last thing that can fail: once it
 	 * has run, the new id is the request's and its cookie is sent. A move
@@ -450,8 +450,9 @@ class Session extends Service
 	 * nothing (see README.SESSION.md) and the held locks are released; when
 	 * another request has already moved the session to a new id, that id
 	 * ends too. Under php the native machinery rotates the id itself. The
-	 * CLI's local array simply empties. It is also the one way for a
-	 * request whose id another request has ended to get a usable id again.
+	 * CLI's local array simply empties. With startFresh() it is the way for
+	 * a request whose id another request ended while it ran to get a usable
+	 * id again.
 	 *
 	 * @throws Exception (json) when the id could not be ended, also when
 	 *         the session store cannot be reached: the request keeps its id
@@ -1167,7 +1168,10 @@ class Session extends Service
 	/**
 	 * Starts the json handler: connects the session redis, binds the
 	 * cookie session id (minting one when needed) and registers the
-	 * shutdown lock release
+	 * shutdown lock release. A cookie id is touched at once while the
+	 * headers can still be sent: one that another request ended before this
+	 * one came is replaced by a fresh id, whose cookie goes out with the
+	 * first write (see RedisJson::arrive() and RedisJson::replaceEnded())
 	 */
 	protected function startJson(): void
 	{
@@ -1181,16 +1185,43 @@ class Session extends Service
 		{
 			$sessionId = $this->createSessionId();
 			$this->sendCookie($sessionId);
+			$this->jsonHandler->open($sessionId);
 		}
-		elseif((int)ini_get('session.cookie_lifetime') > 0)
+		else
 		{
-			// a dated cookie is stamped once while the document TTL
-			// slides - re-send it so both lifetimes slide together
-			// (the default 0 = a browser-session cookie needs no slide)
-			$this->sendCookie($sessionId, required: false);
+			$this->jsonHandler->open($sessionId);
+			
+			// an id ended before this request holds nothing it may read or
+			// keep: it goes on on a fresh id, as a browser without a cookie
+			// does, and the id that replaced the ended one is never reached.
+			// The fresh id's cookie goes out with the first write: a read sent
+			// alongside a login must not replace the signed-in id's cookie
+			if(headers_sent() === false
+				&& $this->jsonHandler->arrive() === true)
+			{
+				$sessionId = $this->createSessionId();
+				$this->jsonHandler->replaceEnded($sessionId, function() use ($sessionId): bool
+				{
+					// too late once the headers are out: the handler goes back to the ended id
+					if(headers_sent() === true)
+					{
+						return false;
+					}
+					
+					$this->sendCookie($sessionId);
+					
+					return true;
+				});
+			}
+			elseif((int)ini_get('session.cookie_lifetime') > 0)
+			{
+				// a dated cookie is stamped once while the document TTL
+				// slides - re-send it so both lifetimes slide together
+				// (the default 0 = a browser-session cookie needs no slide)
+				$this->sendCookie($sessionId, required: false);
+			}
 		}
 		
-		$this->jsonHandler->open($sessionId);
 		$this->store = new Json($this->jsonHandler);
 		$this->started = true;
 		
@@ -1296,6 +1327,7 @@ class Session extends Service
 	}
 	
 	protected function sendCookie(
+		#[SensitiveParameter]
 		string $sessionId,
 		bool $required = true,
 	): void

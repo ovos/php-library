@@ -19,6 +19,7 @@ use DateTimeInterface;
 use DateTimeZone;
 use JsonException;
 use JsonSerializable;
+use SensitiveParameter;
 use stdClass;
 use Throwable;
 use UnitEnum;
@@ -105,6 +106,13 @@ use const JSON_UNESCAPED_UNICODE;
  * nothing: a list with entries in the way of its path, a value nested
  * deeper than RedisJSON keeps, an increment out of range or by an infinite
  * number, an error reply, a call that reached no server.
+ *
+ * A session id is as good as the sign-in it carries, and a trace keeps the
+ * arguments of each call where zend.exception_ignore_args is off: every
+ * parameter that holds an id, a key or a lock id made from one, or a
+ * closure is a SensitiveParameter - a subclass that overrides such a method
+ * marks it again - and a phpredis exception leaves the store as a copy made
+ * here (see copied()).
  *
  * Values are stored as JSON (see normalize()): an object only as a
  * Storable's fields, a date or an enum case, each in a map that names its
@@ -341,6 +349,7 @@ class Store
 	 * The session document exists only after the first write
 	 */
 	public function exists(
+		#[SensitiveParameter]
 		string $sessionId,
 	): bool
 	{
@@ -349,7 +358,7 @@ class Store
 			return false;
 		}
 		
-		return (int)$this->functions->sendOrClose($client,
+		return (int)$this->sendOrClose($client,
 			fn(): mixed => $client->exists($this->key($sessionId))) === 1;
 	}
 	
@@ -360,6 +369,7 @@ class Store
 	 * the class) nothing is read and $ended turns true
 	 */
 	public function get(
+		#[SensitiveParameter]
 		string $sessionId,
 		array $path,
 		bool $seen = false,
@@ -379,6 +389,7 @@ class Store
 	 * already-held lock and after a check); an ended id as get() reads it
 	 */
 	public function read(
+		#[SensitiveParameter]
 		string $sessionId,
 		array $path,
 		bool $seen = false,
@@ -398,6 +409,7 @@ class Store
 	 * the check for an ended id
 	 */
 	public function type(
+		#[SensitiveParameter]
 		string $sessionId,
 		array $path,
 		bool $seen = false,
@@ -431,6 +443,7 @@ class Store
 	 *         segment with a dot in it), before anything is read
 	 */
 	public function getMany(
+		#[SensitiveParameter]
 		string $sessionId,
 		array $paths,
 		bool $seen = false,
@@ -485,13 +498,14 @@ class Store
 	 * apply, the check for an ended id does (see get())
 	 */
 	public function has(
+		#[SensitiveParameter]
 		string $sessionId,
 		array $path,
 		bool $seen = false,
 		?bool &$ended = null,
 	): bool
 	{
-		$type = $this->functions->call('session_type',
+		$type = $this->call('session_type',
 			[$this->key($sessionId), $this->retiredKey($sessionId)],
 			[$this->encodePath(static::segments($path)), $this->flag($seen)],
 			readOnly: true,
@@ -513,6 +527,7 @@ class Store
 	 * as get() reads it; the lock is taken all the same
 	 */
 	public function lock(
+		#[SensitiveParameter]
 		string $sessionId,
 		array $path,
 		bool $seen = false,
@@ -544,6 +559,7 @@ class Store
 	 * when this store does not hold it
 	 */
 	public function release(
+		#[SensitiveParameter]
 		string $sessionId,
 		array $path,
 	): bool
@@ -593,9 +609,11 @@ class Store
 	 *         written), and a write that failed
 	 */
 	public function set(
+		#[SensitiveParameter]
 		string $sessionId,
 		array $path,
 		mixed $value,
+		#[SensitiveParameter]
 		?Closure $beforeSend = null,
 		bool $seen = false,
 	): bool
@@ -628,6 +646,7 @@ class Store
 	 * ended (as set() takes it) and nothing was deleted
 	 */
 	public function remove(
+		#[SensitiveParameter]
 		string $sessionId,
 		array $path,
 		bool $seen = false,
@@ -655,6 +674,7 @@ class Store
 	 *         for its path
 	 */
 	public function increment(
+		#[SensitiveParameter]
 		string $sessionId,
 		array $path,
 		int|float $by = 1,
@@ -711,10 +731,12 @@ class Store
 	 * @throws Exception for what set() throws for its path and value
 	 */
 	public function append(
+		#[SensitiveParameter]
 		string $sessionId,
 		array $path,
 		mixed $value,
 		int $limit = 0,
+		#[SensitiveParameter]
 		?Closure $beforeSend = null,
 		bool $seen = false,
 	): int|false|null
@@ -764,15 +786,21 @@ class Store
 	 * gone): then nothing moves and nothing is marked. A call whose reply
 	 * was lost is asked again, up to MOVE_RETRIES times, with the same new
 	 * id: the move answers a second run as it answered the first, so it is
-	 * sent as a repeatable call too (see Functions::callRepeatable())
+	 * sent as a repeatable call too (see Functions::callRepeatable()). An
+	 * error reply that phpredis raises itself, OOM at the memory limit, is
+	 * an answer: the server refused the move as a whole
 	 *
 	 * @throws Exception when the call failed, also without a connection:
 	 *         the id did not change
-	 * @throws RedisException|RedisClusterException when no try got a reply:
-	 *         the move may have run, and then the old id is ended
+	 * @throws RedisException|RedisClusterException for an error reply that
+	 *         phpredis raises, before any reply was lost: the id did not
+	 *         change; and when no try got a reply: the move may have run, and
+	 *         then the old id is ended
 	 */
 	public function rename(
+		#[SensitiveParameter]
 		string $sessionId,
+		#[SensitiveParameter]
 		string $newSessionId,
 		?string $activityKey = null,
 		bool $seen = false,
@@ -805,12 +833,22 @@ class Store
 				$this->connection->connect();
 			}
 			
+			// the client the call goes out on, to tell an error reply from a lost one afterwards
+			$client = $this->getClient();
 			try
 			{
-				$reply = $this->functions->callRepeatable('session_rename', $keys, $args);
+				$reply = $this->call('session_rename', $keys, $args, repeatable: true);
 			}
 			catch(RedisException|RedisClusterException $exception)
 			{
+				// an error reply the client raised is the server's answer: the move did not run. After a lost
+				// reply it is not, the lost try may have moved the session
+				if($lost === null
+					&& $client?->getLastError() === $exception->getMessage())
+				{
+					throw $exception;
+				}
+				
 				$lost??= $exception;
 				
 				continue;
@@ -835,7 +873,9 @@ class Store
 	 * @throws Exception when the call failed, also without a connection
 	 */
 	public function copy(
+		#[SensitiveParameter]
 		string $sessionId,
+		#[SensitiveParameter]
 		string $newSessionId,
 		?string $activityKey = null,
 		bool $seen = false,
@@ -855,7 +895,7 @@ class Store
 			$this->flag($seen),
 		];
 		
-		return $this->moved($this->functions->call('session_copy', $keys, $args));
+		return $this->moved($this->call('session_copy', $keys, $args));
 	}
 	
 	/**
@@ -870,12 +910,13 @@ class Store
 	 * @throws Exception when the call failed: the id may not be ended
 	 */
 	public function end(
+		#[SensitiveParameter]
 		string $sessionId,
 		string $activityKey,
 		bool $named = false,
 	): ?string
 	{
-		$movedTo = $this->functions->call('session_end',
+		$movedTo = $this->call('session_end',
 			[
 				$this->key($sessionId),
 				$this->retiredKey($sessionId),
@@ -911,15 +952,20 @@ class Store
 	 * back - and with $trimBefore (unix time) drops the members not stamped
 	 * since. The commands the caller adds to the given pipeline follow in a
 	 * round trip of their own. Returns whether the document exists; false
-	 * also without a connection
+	 * also without a connection. $ended turns true when the id is ended: its
+	 * retired mark exists
 	 */
 	public function touch(
+		#[SensitiveParameter]
 		string $sessionId,
+		#[SensitiveParameter]
 		?Closure $alongside = null,
 		?string $activityKey = null,
 		?int $trimBefore = null,
+		?bool &$ended = null,
 	): bool
 	{
+		$ended = false;
 		if(($client = $this->getClient()) === null)
 		{
 			return false;
@@ -934,19 +980,20 @@ class Store
 		// the lifetime goes as a string: a typed millisecond value past 2^31
 		// is cut to a negative one where a C long has 32 bits, and that
 		// deletes the document
-		$exists = $this->functions->call('session_touch', $keys, [
+		$exists = $this->call('session_touch', $keys, [
 			(string)($this->lifetime * 1000),
 			(string)time(),
 			$sessionId,
 			$trimBefore !== null ? (string)$trimBefore : '',
 		]);
+		$ended = $exists === -1;
 		
 		if($alongside !== null)
 		{
 			$pipeline = $client->pipeline();
 			$alongside($pipeline);
 			
-			$this->functions->sendOrClose($client, static fn(): mixed => $pipeline->exec());
+			$this->sendOrClose($client, static fn(): mixed => $pipeline->exec());
 		}
 		
 		return $exists === 1;
@@ -959,6 +1006,7 @@ class Store
 	 * connection
 	 */
 	public function send(
+		#[SensitiveParameter]
 		Closure $commands,
 	): mixed
 	{
@@ -967,7 +1015,69 @@ class Store
 			return null;
 		}
 		
-		return $this->functions->sendOrClose($client, static fn(): mixed => $commands($client));
+		return $this->sendOrClose($client, static fn(): mixed => $commands($client));
+	}
+	
+	/**
+	 * Calls a function of the session library (see Functions::call()), sent
+	 * as Functions::callRepeatable() sends one when $repeatable. A phpredis
+	 * exception is thrown as a copy (see copied())
+	 */
+	protected function call(
+		string $function,
+		#[SensitiveParameter]
+		array $keys = [],
+		#[SensitiveParameter]
+		array $args = [],
+		bool $readOnly = false,
+		bool $repeatable = false,
+	): mixed
+	{
+		try
+		{
+			return $repeatable === true
+				? $this->functions->callRepeatable($function, $keys, $args)
+				: $this->functions->call($function, $keys, $args, $readOnly);
+		}
+		catch(RedisException|RedisClusterException $exception)
+		{
+			throw $this->copied($exception);
+		}
+	}
+	
+	/**
+	 * Runs $send, a command of $client, as Functions::sendOrClose() does; a
+	 * phpredis exception is thrown as a copy (see copied())
+	 */
+	protected function sendOrClose(
+		RedisClient|RedisClusterClient $client,
+		#[SensitiveParameter]
+		Closure $send,
+	): mixed
+	{
+		try
+		{
+			return $this->functions->sendOrClose($client, $send);
+		}
+		catch(RedisException|RedisClusterException $exception)
+		{
+			throw $this->copied($exception);
+		}
+	}
+	
+	/**
+	 * A phpredis exception as the store throws it: the client's own frame and
+	 * the frames below the store hold the keys, and with them the session id,
+	 * among their arguments, so it is a new one of the same class, message and
+	 * code, made here, where every id is a SensitiveParameter, without the
+	 * original as its previous
+	 */
+	protected function copied(
+		#[SensitiveParameter]
+		RedisException|RedisClusterException $exception,
+	): RedisException|RedisClusterException
+	{
+		return new ($exception::class)($exception->getMessage(), $exception->getCode());
 	}
 	
 	/**
@@ -1055,8 +1165,10 @@ class Store
 	 * @return list<array>
 	 */
 	protected function fetch(
+		#[SensitiveParameter]
 		string $sessionId,
 		array $paths,
+		#[SensitiveParameter]
 		array $lockIds,
 		bool $seen = false,
 		?bool &$ended = null,
@@ -1089,8 +1201,10 @@ class Store
 	 * true
 	 */
 	protected function readHeld(
+		#[SensitiveParameter]
 		string $sessionId,
 		array $path,
+		#[SensitiveParameter]
 		string $lockId,
 		bool $seen,
 		?bool &$ended,
@@ -1099,7 +1213,7 @@ class Store
 		// MemoLock's record of the lock: the token of its release
 		$token = $this->memoLock->releaseCall($lockId)[2][0] ?? null;
 		
-		$reply = $this->functions->call('session_get_held',
+		$reply = $this->call('session_get_held',
 			[$this->key($sessionId), $this->retiredKey($sessionId), $this->lockKey($lockId)],
 			[$this->encodePath($path), $token ?? '', $this->flag($seen)],
 			readOnly: true,
@@ -1133,6 +1247,7 @@ class Store
 	 * and MemoLock forgets it too
 	 */
 	protected function forget(
+		#[SensitiveParameter]
 		string $lockId,
 	): void
 	{
@@ -1153,6 +1268,7 @@ class Store
 	 * @return array{0: list<string>, 1: list<string>}
 	 */
 	protected function lockArguments(
+		#[SensitiveParameter]
 		array $lockIds,
 	): array
 	{
@@ -1173,6 +1289,7 @@ class Store
 	 * @return list<string>
 	 */
 	protected function ownLockIds(
+		#[SensitiveParameter]
 		array $lockIds,
 	): array
 	{
@@ -1190,8 +1307,11 @@ class Store
 	 */
 	protected function checkedCall(
 		string $function,
+		#[SensitiveParameter]
 		string $sessionId,
+		#[SensitiveParameter]
 		array $lockIds,
+		#[SensitiveParameter]
 		array $arguments,
 	): mixed
 	{
@@ -1201,7 +1321,7 @@ class Store
 			$checked = $past === true ? [] : $lockIds;
 			[$lockKeys, $tokens] = $this->lockArguments($checked);
 			
-			$reply = $this->functions->call($function,
+			$reply = $this->call($function,
 				[$this->key($sessionId), $this->retiredKey($sessionId), ...$lockKeys],
 				[...$arguments, ...$tokens],
 				readOnly: true,
@@ -1240,6 +1360,7 @@ class Store
 	 * @param Closure(bool): array{0: mixed, 1: ?string} $call
 	 */
 	protected function untilFree(
+		#[SensitiveParameter]
 		Closure $call,
 	): mixed
 	{
@@ -1288,8 +1409,10 @@ class Store
 	 */
 	protected function write(
 		string $function,
+		#[SensitiveParameter]
 		string $sessionId,
 		array $path,
+		#[SensitiveParameter]
 		array $arguments,
 	): mixed
 	{
@@ -1302,7 +1425,7 @@ class Store
 			[$lockKeys, $tokens] = $this->lockArguments($checked);
 			
 			// the mark first: an ended id is refused at 0 and never waits
-			$result = $this->written($path, $this->functions->call($function,
+			$result = $this->written($path, $this->call($function,
 				[$this->key($sessionId), $this->retiredKey($sessionId), ...$lockKeys],
 				[...$arguments, ...$tokens],
 			));
@@ -1330,7 +1453,9 @@ class Store
 	 * @throws Exception always
 	 */
 	protected function throwLost(
+		#[SensitiveParameter]
 		string $lockId,
+		#[SensitiveParameter]
 		array $lockIds,
 		array $path,
 	): never
@@ -1493,6 +1618,7 @@ class Store
 	 * taken anywhere above a value also covers it
 	 */
 	protected function lockScope(
+		#[SensitiveParameter]
 		string $sessionId,
 		array $path,
 	): array
@@ -1510,6 +1636,7 @@ class Store
 	}
 	
 	protected function ancestorLockIds(
+		#[SensitiveParameter]
 		string $sessionId,
 		array $path,
 	): array
@@ -1524,7 +1651,9 @@ class Store
 	 * Waits for the broadest foreign lock among the given ids, if any
 	 */
 	protected function waitForForeignLocks(
+		#[SensitiveParameter]
 		string $sessionId,
+		#[SensitiveParameter]
 		array $lockIds,
 	): void
 	{
@@ -1537,6 +1666,7 @@ class Store
 	}
 	
 	protected function key(
+		#[SensitiveParameter]
 		string $sessionId,
 	): string
 	{
@@ -1549,6 +1679,7 @@ class Store
 	 * (and so the same cluster slot)
 	 */
 	protected function retiredKey(
+		#[SensitiveParameter]
 		string $sessionId,
 	): string
 	{
@@ -1565,6 +1696,7 @@ class Store
 	 * ['a', 'b'] never share a lock, an ordinary path reads as before
 	 */
 	protected function lockId(
+		#[SensitiveParameter]
 		string $sessionId,
 		array $path,
 	): string
@@ -1588,6 +1720,7 @@ class Store
 	 * ":lock" type suffix last)
 	 */
 	protected function lockKey(
+		#[SensitiveParameter]
 		string $lockId,
 	): string
 	{
