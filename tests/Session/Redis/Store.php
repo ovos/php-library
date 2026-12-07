@@ -9,6 +9,7 @@ use Ovos\Cache\Redis\Functions;
 use Ovos\Connection\Redis as Connection;
 use Ovos\Container\Inject;
 use Ovos\Exception;
+use Ovos\Session\Redis\Lock as SessionLock;
 use Ovos\Session\Redis\Store as SessionStore;
 use Ovos\Session\Storable;
 use Ovos\Test;
@@ -18,6 +19,7 @@ use Closure;
 use JsonSerializable;
 use Override;
 use Redis as RedisClient;
+use RedisCluster as RedisClusterClient;
 use RedisException;
 use Throwable;
 
@@ -380,6 +382,79 @@ class Store extends Test
 		
 		return $this->adjustableStore($lockTtlMs, $waitAttempts)
 			->useMemoLock($memoLock);
+	}
+	
+	/**
+	 * A store whose session lock, each time its lastMillisecond is set, finds
+	 * the locks at its next look from within a wait as Redis does in their
+	 * last millisecond: PTTL 0, and each lock gone right after. Its waits
+	 * last up to $lockTtlMs
+	 */
+	protected function lastMillisecondStore(
+		int $lockTtlMs,
+	): SessionStore
+	{
+		$lock = new class(
+			$this->connection,
+			$this->queueConnection,
+			self::PREFIX,
+			new ArrayObject([
+				'queue' => [
+					'enabled' => true,
+					'lock_ttl_ms' => $lockTtlMs,
+					'wait_attempts' => 3,
+				],
+			]),
+		) extends SessionLock
+		{
+			public bool $lastMillisecond = false;
+			
+			protected bool $waiting = false;
+			
+			#[Override]
+			protected function awaitRelease(
+				array $lockKeys,
+				float|int $waitMs,
+			): bool
+			{
+				$this->waiting = true;
+				try
+				{
+					return parent::awaitRelease($lockKeys, $waitMs);
+				}
+				finally
+				{
+					$this->waiting = false;
+				}
+			}
+			
+			#[Override]
+			protected function pttlMany(
+				RedisClient|RedisClusterClient $client,
+				array $lockKeys,
+			): array
+			{
+				$remaining = parent::pttlMany($client, $lockKeys);
+				if($this->waiting === false
+					|| $this->lastMillisecond === false)
+				{
+					return $remaining;
+				}
+				
+				// what is left rounds down to 0 ms, and the lock expires after the look
+				$this->lastMillisecond = false;
+				foreach($lockKeys as $id => $lockKey)
+				{
+					$client->del($lockKey);
+					$remaining[$id] = 0;
+				}
+				
+				return $remaining;
+			}
+		};
+		
+		return $this->adjustableStore($lockTtlMs)
+			->useMemoLock($lock);
 	}
 	
 	/**
@@ -2138,6 +2213,76 @@ class Store extends Test
 			&& $writeWaits === 2
 			&& $readAgain === 'again'
 			&& $readWaits === 2;
+	}
+	
+	/**
+	 * RULE: a write and a lock() held up by another request's lock in its
+	 * last millisecond - its PTTL rounds down to 0, and it expires unreleased
+	 * right after - wait about as long as that lock lives, not their whole
+	 * window: each lands well within its 3 s.
+	 * Falsify: count a PTTL of 0 as no expiration in
+	 * MemoLock\Redis::heldFor().
+	 */
+	public function aCallHeldUpByALockInItsLastMillisecondWaitsBriefly(): bool
+	{
+		$client = $this->connection->getClient();
+		$sessionId = $this->id();
+		$lockKey = $this->key($sessionId, 'v', 'lock');
+		$store = $this->lastMillisecondStore(3000);
+		$lock = $store->getMemoLock();
+		$store->set($sessionId, ['v'], 'before');
+		
+		$client->set($lockKey, 'another request', ['PX' => 30000]);
+		$lock->lastMillisecond = true;
+		$startedAt = hrtime(true);
+		$written = $store->set($sessionId, ['v'], 'mine');
+		$writeWaitedMs = (hrtime(true) - $startedAt) / 1e6;
+		$writeLooked = $lock->lastMillisecond === false;
+		
+		$client->set($lockKey, 'another request', ['PX' => 30000]);
+		$lock->lastMillisecond = true;
+		$startedAt = hrtime(true);
+		$read = $store->lock($sessionId, ['v']);
+		$lockWaitedMs = (hrtime(true) - $startedAt) / 1e6;
+		$lockLooked = $lock->lastMillisecond === false;
+		
+		// read as locks without an expiration, each call would wait its 3 s
+		return $written === true
+			&& $writeLooked === true
+			&& $writeWaitedMs < 1000
+			&& $read === 'mine'
+			&& $lockLooked === true
+			&& $lockWaitedMs < 1000
+			&& $store->release($sessionId, ['v']) === true;
+	}
+	
+	/**
+	 * RULE: a write held up by another request's lock without an expiration
+	 * waits its whole window, as for a lock that outlives it, and then goes
+	 * past it: with one wait of 300 ms it lands after at least that long,
+	 * the lock left as it was.
+	 * Falsify: count a lock without an expiration as one millisecond left in
+	 * MemoLock\Redis::heldFor().
+	 */
+	public function aCallHeldUpByALockWithoutAnExpirationWaitsItsWindow(): bool
+	{
+		$store = $this->store(lockTtlMs: 300, waitAttempts: 1);
+		$client = $this->connection->getClient();
+		$sessionId = $this->id();
+		$lockKey = $this->key($sessionId, 'v', 'lock');
+		$store->set($sessionId, ['v'], 'before');
+		$client->set($lockKey, 'another request');
+		
+		$startedAt = hrtime(true);
+		$written = $store->set($sessionId, ['v'], 'past');
+		$waitedMs = (hrtime(true) - $startedAt) / 1e6;
+		
+		// read as a lock in its last millisecond, the wait would end after about 25 ms
+		return $written === true
+			&& $waitedMs >= 270
+			&& $store->read($sessionId, ['v']) === 'past'
+			&& $client->get($lockKey) === 'another request'
+			&& $client->pttl($lockKey) === -1;
 	}
 	
 	/**

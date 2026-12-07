@@ -770,9 +770,10 @@ class Redis extends MemoLock
 	}
 	
 	/**
-	 * How long the longest of the locks still lives (0 for one without an
-	 * expiration), null when one of them is gone or they cannot be looked
-	 * at - a failure must not block the host application
+	 * How long the longest of the locks still lives: 0 for one without an
+	 * expiration, at least 1 for one with (PTTL rounds down and answers 0 in a
+	 * lock's last millisecond); null when one of them is gone or they cannot
+	 * be looked at - a failure must not block the host application
 	 *
 	 * @param array<string, string> $lockKeys
 	 */
@@ -800,7 +801,12 @@ class Redis extends MemoLock
 				return null;
 			}
 			
-			$longestMs = max($longestMs, (int)$remainingMs);
+			// -1: no expiration; 0: the lock's last millisecond, which waitLeftMs()
+			// must not read as none
+			$leftMs = $remainingMs === -1
+				? 0
+				: max(1, (int)$remainingMs);
+			$longestMs = max($longestMs, $leftMs);
 		}
 		
 		return $longestMs;

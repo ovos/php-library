@@ -22,6 +22,7 @@ use Throwable;
 
 use function bin2hex;
 use function hash;
+use function hrtime;
 use function microtime;
 use function random_bytes;
 use function sprintf;
@@ -621,6 +622,145 @@ class Redis extends Test
 	}
 	
 	/**
+	 * RULE: a lock whose look answers PTTL 0 is in its last millisecond, not
+	 * one without an expiration: Redis rounds what is left down, and a lock
+	 * that expires publishes nothing, so waitForRelease() returns shortly
+	 * after the lock went, not at the end of its wait.
+	 * Falsify: count a PTTL of 0 as no expiration in
+	 * MemoLock\Redis::heldFor().
+	 */
+	public function aLockInItsLastMillisecondIsWaitedForBriefly(): bool
+	{
+		return $this->lookedAtInItsLastMillisecond(
+			static fn(RedisMemoLock $memoLock, string $id): bool => $memoLock
+				->waitForRelease($id, self::HOLDER_LOCK_TTL_MS) === true,
+		);
+	}
+	
+	/**
+	 * RULE: the same for a cache waiter: it takes the lock its holder left to
+	 * expire and computes, shortly after.
+	 * Falsify: count a PTTL of 0 as no expiration in
+	 * MemoLock\Redis::heldFor().
+	 */
+	public function aLockInItsLastMillisecondIsWaitedForBrieflyByACacheWaiter(): bool
+	{
+		return $this->lookedAtInItsLastMillisecond(
+			static function(RedisMemoLock $memoLock, string $id): bool
+			{
+				$result = $memoLock->lockAndQueue($id,
+					fetcher: static fn(): ?string => null,
+					resolver: static fn(): string => 'computed',
+					queue: true,
+					queueLockTtlMs: self::HOLDER_LOCK_TTL_MS,
+				);
+				
+				return $result === 'computed';
+			},
+		);
+	}
+	
+	/**
+	 * RULE: the same for a batch's wait for any of its locks: the wait runs
+	 * out with the lock, having heard nothing.
+	 * Falsify: count a PTTL of 0 as no expiration in
+	 * MemoLock\Redis::heldFor().
+	 */
+	public function aLockInItsLastMillisecondIsWaitedForBrieflyByABatch(): bool
+	{
+		return $this->lookedAtInItsLastMillisecond(
+			static function(RedisMemoLock $memoLock, string $id): bool
+			{
+				$heard = true;
+				$free = $memoLock->waitForAny([$id], self::HOLDER_LOCK_TTL_MS, $heard);
+				
+				return $free === false
+					&& $heard === false;
+			},
+		);
+	}
+	
+	/**
+	 * RULE: a lock without an expiration is waited for until its holder
+	 * releases it, however long that takes: here after five stray messages
+	 * and a second, and the waiter finds the value stored with the release.
+	 * Falsify: count a lock without an expiration as one millisecond left in
+	 * MemoLock\Redis::heldFor().
+	 */
+	public function aLockWithoutAnExpirationIsWaitedForUntilItsRelease(): bool
+	{
+		$id = 'endless:' . bin2hex(random_bytes(4));
+		$client = $this->memoLock->getClient();
+		$lockKey = $this->memoLock
+			->getPrefixer()
+			->prefix(RedisMemoLock::TYPE_LOCK, $id);
+		$process = $this->holder('noisy', $id);
+		if($process === null)
+		{
+			return false;
+		}
+		
+		try
+		{
+			if($this->waitForFlag($id) === false)
+			{
+				return false;
+			}
+			
+			// the holder's lock loses its expiration before the waiter looks at it
+			$persisted = $client->persist($lockKey);
+			
+			$released = $this->memoLock
+				->waitForRelease($id, self::HOLDER_LOCK_TTL_MS);
+			
+			// the holder stores its value before it releases
+			return $persisted === true
+				&& $released === true
+				&& $client->get($this->holderKey('value', $id)) === 'held';
+		}
+		finally
+		{
+			Parallel::close($process);
+			$this->deleteHolderKeys($id);
+		}
+	}
+	
+	/**
+	 * RULE: a lock without an expiration that nobody releases is waited for
+	 * the whole wait: a batch's wait of 500 ms runs out after it, having
+	 * heard nothing.
+	 * Falsify: count a lock without an expiration as one millisecond left in
+	 * MemoLock\Redis::heldFor().
+	 */
+	public function aLockWithoutAnExpirationIsWaitedForTheWholeWait(): bool
+	{
+		$id = 'kept:' . bin2hex(random_bytes(4));
+		$client = $this->memoLock->getClient();
+		$lockKey = $this->memoLock
+			->getPrefixer()
+			->prefix(RedisMemoLock::TYPE_LOCK, $id);
+		
+		try
+		{
+			$client->set($lockKey, 'another request');
+			
+			$heard = true;
+			$startedAt = hrtime(true);
+			$free = $this->memoLock->waitForAny([$id], 500, $heard);
+			$elapsedMs = (hrtime(true) - $startedAt) / 1e6;
+			
+			// read as a lock in its last millisecond, the wait would end after about 25 ms
+			return $free === false
+				&& $heard === false
+				&& $elapsedMs >= 450;
+		}
+		finally
+		{
+			$client->del($lockKey);
+		}
+	}
+	
+	/**
 	 * Holds a lock as another process would, and releases it - its value
 	 * stored first - after $wait looked at the lock and before its wait
 	 * subscribes: true when $wait passes and was over well within the
@@ -768,6 +908,112 @@ class Redis extends Test
 				}
 				
 				return $longestMs;
+			}
+		};
+	}
+	
+	/**
+	 * Holds a lock as another process would, for 5 s, and has $wait look at
+	 * it in its last millisecond: the first look from within a wait answers
+	 * PTTL 0, and the lock is gone right after, unreleased. True when $wait
+	 * passes, the look was made, and the wait was over well within its 5 s
+	 *
+	 * @param Closure(RedisMemoLock, string): bool $wait
+	 */
+	protected function lookedAtInItsLastMillisecond(
+		Closure $wait,
+	): bool
+	{
+		$id = 'last:' . bin2hex(random_bytes(4));
+		$client = $this->memoLock->getClient();
+		$lockKey = $this->memoLock
+			->getPrefixer()
+			->prefix(RedisMemoLock::TYPE_LOCK, $id);
+		$memoLock = $this->lastMillisecondLock();
+		
+		try
+		{
+			$client->set($lockKey, 'another request', ['PX' => self::HOLDER_LOCK_TTL_MS]);
+			
+			$startedAt = hrtime(true);
+			$passed = $wait($memoLock, $id);
+			$elapsedMs = (hrtime(true) - $startedAt) / 1e6;
+			
+			// read as a lock without an expiration, the wait would run its 5 s
+			return $passed === true
+				&& $memoLock->lastMillisecond === false
+				&& $elapsedMs < 1000;
+		}
+		finally
+		{
+			$memoLock->releaseActiveLock($id);
+			$client->del($lockKey);
+		}
+	}
+	
+	/**
+	 * A MemoLock on the test's configuration whose first look at the locks
+	 * from within a wait finds them as Redis does in their last millisecond:
+	 * PTTL 0, and each lock gone right after
+	 */
+	protected function lastMillisecondLock(): RedisMemoLock
+	{
+		$persistent = $this->container
+			->getClass(Persistent::class, parameters: [
+				'config' => $this->cacheConfig,
+			]);
+		
+		return new class(
+			$persistent->getConnection(),
+			$persistent->getQueueConnection(),
+			$this->cacheConfig->prefix,
+			$this->cacheConfig->persistent,
+			$this,
+		) extends RedisMemoLock
+		{
+			public bool $lastMillisecond = true;
+			
+			protected bool $waiting = false;
+			
+			#[Override]
+			protected function awaitRelease(
+				array $lockKeys,
+				float|int $waitMs,
+			): bool
+			{
+				$this->waiting = true;
+				try
+				{
+					return parent::awaitRelease($lockKeys, $waitMs);
+				}
+				finally
+				{
+					$this->waiting = false;
+				}
+			}
+			
+			#[Override]
+			protected function pttlMany(
+				RedisClient|RedisClusterClient $client,
+				array $lockKeys,
+			): array
+			{
+				$remaining = parent::pttlMany($client, $lockKeys);
+				if($this->waiting === false
+					|| $this->lastMillisecond === false)
+				{
+					return $remaining;
+				}
+				
+				// what is left rounds down to 0 ms, and the lock expires after the look
+				$this->lastMillisecond = false;
+				foreach($lockKeys as $id => $lockKey)
+				{
+					$client->del($lockKey);
+					$remaining[$id] = 0;
+				}
+				
+				return $remaining;
 			}
 		};
 	}
