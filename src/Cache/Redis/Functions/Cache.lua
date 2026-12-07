@@ -150,10 +150,14 @@ end
 -- later than the item would have (LT), the key - and its epoch - not before
 -- the guard's window ends
 local function cache_soft_mark(key, token, window_ms, soft_ms)
+	-- PTTL rounds what is left down: it answers 0 for a key in its last
+	-- millisecond and -1 for one without an expiry, so only -1 leaves the
+	-- stale time uncapped; 0 keeps 1 ms (HPEXPIRE with 0 removes the fields
+	-- at once)
 	local ttl_ms = redis.call('PTTL', key)
 	local left_ms = soft_ms
-	if ttl_ms > 0 and ttl_ms < left_ms then
-		left_ms = ttl_ms
+	if ttl_ms >= 0 and ttl_ms < left_ms then
+		left_ms = math.max(1, ttl_ms)
 	end
 	
 	redis.call('HSET', key, CACHE_EPOCH, token, CACHE_INVALIDATED, '1')
@@ -282,9 +286,12 @@ local function cache_write_expiry(item_key, ttl_s, had_data, rem_ms, window_ms, 
 		end
 	elseif had_data == 0 then
 		redis.call('PERSIST', item_key)
-	elseif fresh_epoch and window_ms > 0 and rem_ms > 0 and rem_ms < window_ms then
+	elseif fresh_epoch and window_ms > 0 and rem_ms >= 0 and rem_ms < window_ms then
+		-- PTTL rounds what is left down: 0 is a key in its last millisecond
+		-- (-1 one without an expiry), whose data keeps 1 ms - HPEXPIRE with
+		-- 0 removes the fields at once
 		redis.call('PEXPIRE', item_key, window_ms)
-		redis.call('HPEXPIRE', item_key, rem_ms, 'FIELDS', #fields, unpack(fields))
+		redis.call('HPEXPIRE', item_key, math.max(1, rem_ms), 'FIELDS', #fields, unpack(fields))
 	end
 end
 

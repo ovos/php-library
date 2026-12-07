@@ -3,8 +3,10 @@ declare(strict_types=1);
 
 namespace Tests\Cache\Store;
 
+use Closure;
 use Ovos\Cache\MemoLock\Redis as RedisMemoLock;
 use Ovos\Cache\Prefixer;
+use Ovos\Cache\Redis\Functions;
 use Ovos\Cache\Store\Redis as Store;
 use Ovos\Cache\Store\KeyValue\Redis as KeyValueRedis;
 use Ovos\Cache\Store\KeyValue\TagIndex;
@@ -23,15 +25,23 @@ use Override;
 use Redis as RedisClient;
 use RedisCluster as RedisClusterClient;
 use ReflectionMethod;
+use RuntimeException;
 
 use function count;
 use function array_diff;
+use function array_map;
 use function array_values;
 use function bin2hex;
+use function hrtime;
 use function in_array;
+use function is_array;
+use function is_string;
 use function microtime;
 use function preg_match;
 use function random_bytes;
+use function random_int;
+use function sprintf;
+use function strval;
 
 /**
  * Redis
@@ -49,6 +59,17 @@ class Redis extends Test
 	use TraitBatch;
 	
 	public const string KEY_ITEM = 'item';
+	
+	/**
+	 * How many fresh items inItsLastMillisecond() tries before it gives up: about one try in five finds the
+	 * item in its last millisecond
+	 */
+	protected const int LAST_MILLISECOND_TRIES = 200;
+	
+	/**
+	 * The invalidation window of the store whose call inItsLastMillisecond() looks at (ms)
+	 */
+	protected const int CALL_WINDOW_MS = 10000;
 	
 	protected ?Store $store = null;
 	
@@ -684,6 +705,264 @@ class Redis extends Test
 		return $probe->invalidateTags([]) === true
 			&& $probe->invalidateTags([], Store::MATCHING_ALL) === true
 			&& $counter->sent === [];
+	}
+	
+	/**
+	 * RULE: a write-through without a TTL onto an item in its last millisecond (PTTL 0) keeps the key, and
+	 * the new epoch it brings, a full window, so every guarded write within the window sees the epoch; the
+	 * value keeps what the item had left, and the next read misses.
+	 * Falsify: test rem_ms > 0 in the last branch of cache_write_expiry() (Cache.lua).
+	 */
+	public function aWriteThroughOntoAnItemInItsLastMillisecondKeepsItsEpochAWindow(): bool
+	{
+		return $this->inItsLastMillisecond(
+			'cache_set',
+			static function(Store $owner, string $key): void
+			{
+				$owner->set($key, 'old');
+			},
+			static fn(Store $writer, string $key): bool => $writer->set($key, 'new'),
+			function(array $looks, Store $writer, string $key): bool
+			{
+				[, $written, $keptMs, $dataMs, $epoch] = $looks;
+				$expired = $this->awaitServer(fn(): bool => $this->dataExpired($writer, [$key]), 1000);
+				$kept = $writer->getClient()
+					->hGet($writer->itemId($key), KeyValueRedis::KEY_EPOCH);
+				
+				// the HPTTL in the MULTI: the value keeps 1 ms, neither none nor 0 (gone at once)
+				return $written === 1
+					&& $keptMs > self::CALL_WINDOW_MS - 1000
+					&& $keptMs <= self::CALL_WINDOW_MS
+					&& is_array($dataMs)
+					&& (int)$dataMs[0] >= 0
+					&& (int)$dataMs[0] <= 1
+					&& $expired
+					&& is_string($epoch)
+					&& $kept === $epoch
+					&& $this->guardStore()->get($key, queue: false) === null;
+			},
+		);
+	}
+	
+	/**
+	 * RULE: a write-through without a TTL onto an item without an expiry (PTTL -1) leaves it without one: the
+	 * key, the new epoch and the value alike.
+	 * Falsify: drop rem_ms >= 0 from the last branch of cache_write_expiry() (Cache.lua).
+	 */
+	public function aWriteThroughOntoAnItemWithoutAnExpiryKeepsItWithoutOne(): bool
+	{
+		$owner = $this->guardStore();
+		$writer = $this->guardStore(['invalidation_window_ms' => self::CALL_WINDOW_MS]);
+		$client = $writer->getClient();
+		$key = $this->guardKey('untimed-write-through');
+		$id = $writer->itemId($key);
+		$owner->set($key, 'old');
+		$before = $client->hGet($id, KeyValueRedis::KEY_EPOCH);
+		
+		$writer->set($key, 'new');
+		$keyMs = (int)$client->pTtl($id);
+		$dataMs = $client->rawCommand('HPTTL', $id, 'FIELDS', 1, KeyValueRedis::KEY_DATA);
+		$epoch = $client->hGet($id, KeyValueRedis::KEY_EPOCH);
+		
+		return $keyMs === -1
+			&& is_array($dataMs)
+			&& (int)$dataMs[0] === -1
+			&& is_string($epoch)
+			&& $epoch !== $before
+			&& $this->guardStore()->get($key, queue: false) === 'new';
+	}
+	
+	/**
+	 * RULE: a tag invalidation that reaches a soft value in its last millisecond (PTTL 0) lets the value go
+	 * with that millisecond instead of serving it aged for its stale time: the key, and the invalidation's
+	 * epoch, stay the window, and the next read computes.
+	 * Falsify: test ttl_ms > 0 in cache_soft_mark() (Cache.lua).
+	 */
+	public function aSoftValueInItsLastMillisecondIsNotKeptForItsStaleTime(): bool
+	{
+		$tag = '';
+		
+		return $this->inItsLastMillisecond(
+			'cache_unlink_by_tag',
+			function(Store $owner, string $key) use (&$tag): void
+			{
+				$tag = $this->guardTag();
+				$owner->get($key, fn(): string => 'old', 60, [$tag], stale: 60, soft: true);
+			},
+			static function(Store $invalidator) use (&$tag): bool
+			{
+				return $invalidator->invalidateTags([$tag]);
+			},
+			function(array $looks, Store $invalidator, string $key) use (&$tag): bool
+			{
+				[, , $keptMs, $dataMs] = $looks;
+				$expired = $this->awaitServer(fn(): bool => $this->dataExpired($invalidator, [$key]), 1000);
+				$reader = $this->guardStore();
+				$this->capture($reader, $deferred);
+				$served = $reader->get($key, fn(): string => 'new', 60, [$tag], stale: 60, soft: true);
+				
+				// the HPTTL in the MULTI: the value keeps 1 ms, not its stale time
+				return is_array($dataMs)
+					&& (int)$dataMs[0] >= 0
+					&& (int)$dataMs[0] <= 1
+					&& $keptMs > self::CALL_WINDOW_MS - 1000
+					&& $keptMs <= self::CALL_WINDOW_MS
+					&& $expired
+					&& $served === 'new'
+					&& $deferred === [];
+			},
+		);
+	}
+	
+	/**
+	 * RULE: a tag invalidation that reaches a soft value without an expiry (PTTL -1) keeps the value its whole
+	 * stale time, served aged meanwhile, and the key as long.
+	 * Falsify: drop ttl_ms >= 0 from cache_soft_mark() (Cache.lua).
+	 */
+	public function aSoftValueWithoutAnExpiryIsKeptForItsStaleTime(): bool
+	{
+		$owner = $this->guardStore();
+		$invalidator = $this->guardStore(['invalidation_window_ms' => self::CALL_WINDOW_MS]);
+		$reader = $this->guardStore();
+		$client = $owner->getClient();
+		$tag = $this->guardTag();
+		$key = $this->guardKey('untimed-soft');
+		$id = $owner->itemId($key);
+		$this->capture($reader, $deferred);
+		
+		$owner->get($key, fn(): string => 'old', 0, [$tag], stale: 60, soft: true);
+		$untimed = (int)$client->pTtl($id);
+		$invalidator->invalidateTags([$tag]);
+		$keyMs = (int)$client->pTtl($id);
+		$dataMs = $client->rawCommand('HPTTL', $id, 'FIELDS', 1, KeyValueRedis::KEY_DATA);
+		$served = $reader->get($key, fn(): string => 'new', 0, [$tag], stale: 60, soft: true);
+		
+		return $untimed === -1
+			&& $keyMs > 59000
+			&& $keyMs <= 60000
+			&& is_array($dataMs)
+			&& (int)$dataMs[0] > 59000
+			&& (int)$dataMs[0] <= 60000
+			&& $served === 'old'
+			&& count($deferred) === 1;
+	}
+	
+	/**
+	 * Runs $call against fresh items until one was in its last millisecond when the call reached it, and
+	 * answers what $check answers then. Each try: $prepare writes the item through a fresh store, the item is
+	 * set to expire in 30 ms, and after a busy wait of 25 to 31 ms $call runs through another fresh store
+	 * (its window CALL_WINDOW_MS), which sends $function with its looks (see lookAround()). The round trip
+	 * varies by milliseconds, so some tries find PTTL 0, which no script can fake; the others are dropped.
+	 * Throws when none did: the rule was not checked
+	 *
+	 * @param Closure(Store, string): void $prepare
+	 * @param Closure(Store, string): mixed $call
+	 * @param Closure(array, Store, string): bool $check
+	 */
+	protected function inItsLastMillisecond(
+		string $function,
+		Closure $prepare,
+		Closure $call,
+		Closure $check,
+	): bool
+	{
+		for($try = 0; $try < self::LAST_MILLISECOND_TRIES; $try++)
+		{
+			$key = $this->guardKey('last-millisecond');
+			$caller = $this->guardStore(['invalidation_window_ms' => self::CALL_WINDOW_MS]);
+			$id = $caller->itemId($key);
+			$functions = $this->lookAround($caller, $function, $id);
+			// loaded before the wait: the timed call sends nothing else first
+			$functions->loadLibraries();
+			$prepare($this->guardStore(), $key);
+			
+			$client = $caller->getClient();
+			$client->pExpire($id, 30);
+			$this->busyWait(random_int(25000, 31000) / 1000);
+			$call($caller, $key);
+			if(($functions->looks[0] ?? null) === 0)
+			{
+				return $check($functions->looks, $caller, $key);
+			}
+			
+			$client->del($id);
+		}
+		
+		throw new RuntimeException(sprintf(
+			'none of %d tries reached its item in its last millisecond (PTTL 0): the rule was not checked',
+			self::LAST_MILLISECOND_TRIES,
+		));
+	}
+	
+	/**
+	 * Gives $store a Functions that sends each call of the Lua function $function in one MULTI with looks at
+	 * the item $id, kept in its $looks: [the PTTL before the call, the call's reply, the PTTL after it, the
+	 * HPTTL of the data, the epoch]. A MULTI runs on one reading of the server's clock, so the PTTL before is
+	 * what the call saw
+	 */
+	protected function lookAround(
+		KeyValueRedis $store,
+		string $function,
+		string $id,
+	): Functions
+	{
+		$libraries = $store->getFunctions()->libraries;
+		$functions = new class($libraries, $store->getConnection(), $this->cacheConfig->prefix) extends Functions
+		{
+			public string $looked = '';
+			
+			public string $id = '';
+			
+			public ?array $looks = null;
+			
+			#[Override]
+			public function call(
+				string $function,
+				array $keys = [],
+				array $args = [],
+				bool $readOnly = false,
+				bool $long = false,
+			): mixed
+			{
+				if($function !== $this->looked)
+				{
+					return parent::call($function, $keys, $args, $readOnly, $long);
+				}
+				
+				$this->loadLibraries();
+				// strings, as call() sends them
+				$args = array_map(strval(...), $args);
+				$this->looks = $this->getClient()
+					->multi()
+					->pttl($this->id)
+					->fcall($this->functionsPrefix($function), $keys, $args)
+					->pttl($this->id)
+					->rawCommand('HPTTL', $this->id, 'FIELDS', 1, KeyValueRedis::KEY_DATA)
+					->hGet($this->id, KeyValueRedis::KEY_EPOCH)
+					->exec();
+				
+				return $this->looks[1] ?? false;
+			}
+		};
+		$functions->looked = $function;
+		$functions->id = $id;
+		(fn(): Functions => $this->functions = $functions)->call($store);
+		
+		return $functions;
+	}
+	
+	/**
+	 * Waits $ms on the clock: usleep() oversleeps by a millisecond or more
+	 */
+	protected function busyWait(
+		float $ms,
+	): void
+	{
+		$until = hrtime(true) + (int)($ms * 1e6);
+		while(hrtime(true) < $until)
+		{
+			// spins
+		}
 	}
 	
 	/**
