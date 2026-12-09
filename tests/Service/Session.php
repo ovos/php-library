@@ -10,12 +10,35 @@ use Ovos\Test;
 use Ovos\Test\Internal;
 use Override;
 
+use function Ovos\container;
+
+use function bin2hex;
+use function fclose;
+use function glob;
 use function ini_get;
 use function ini_set;
+use function is_array;
+use function is_resource;
+use function json_decode;
+use function mkdir;
+use function proc_close;
+use function proc_open;
+use function random_bytes;
+use function restore_error_handler;
+use function rmdir;
+use function set_error_handler;
 use function str_contains;
+use function stream_get_contents;
+use function sys_get_temp_dir;
+use function unlink;
+
+use const BASE_DIR;
+use const DIRECTORY_SEPARATOR;
+use const PHP_BINARY;
 
 /**
- * Session — how the "session.ini" block of the php handler reaches php.ini
+ * Session — how the "session.ini" block of the php handler reaches php.ini,
+ * and how the php handler moves a session to a fresh id
  */
 class Session extends Test
 {
@@ -147,6 +170,93 @@ class Session extends Test
 		$this->session(SessionService::HANDLER_JSON, ['lockingenabled' => '1']);
 		
 		return true;
+	}
+	
+	/**
+	 * RULE: under the php handler regenerateId() starts the session it
+	 * moves when nothing has started it yet: a login by a remember-me
+	 * token can be the request's first use of the session. It answers
+	 * true, the session is active under an id, and nothing warns. Run in a
+	 * process of its own (Session/Regenerate.file.php): PHP starts no
+	 * native session once the runner has printed.
+	 * Falsify: drop the start() call at the top of regenerateId() -
+	 * session_regenerate_id() warns that no session is active and answers
+	 * false.
+	 */
+	public function thePhpHandlerStartsTheSessionItMoves(): bool
+	{
+		$directory = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-session-' . bin2hex(random_bytes(4));
+		mkdir($directory);
+		
+		$script = __DIR__ . DIRECTORY_SEPARATOR . 'Session' . DIRECTORY_SEPARATOR . 'Regenerate.file.php';
+		$autoloader = BASE_DIR . 'vendor' . DIRECTORY_SEPARATOR . 'autoload.php';
+		$output = '';
+		$process = proc_open([
+			PHP_BINARY,
+			'-d',
+			'opcache.enable_cli=0',
+			$script,
+			$autoloader,
+			$directory,
+		], [
+			1 => ['pipe', 'w'],
+			2 => ['pipe', 'w'],
+		], $pipes);
+		if(is_resource($process))
+		{
+			$output = (string)stream_get_contents($pipes[1]);
+			fclose($pipes[1]);
+			fclose($pipes[2]);
+			proc_close($process);
+		}
+		
+		foreach(glob($directory . DIRECTORY_SEPARATOR . '*') ?: [] as $file)
+		{
+			unlink($file);
+		}
+		rmdir($directory);
+		
+		$report = json_decode($output, true);
+		
+		return is_array($report)
+			&& $report['moved'] === true
+			&& $report['active'] === true
+			&& $report['id'] === true
+			&& $report['warnings'] === [];
+	}
+	
+	/**
+	 * RULE: on the CLI, where no session exists, regenerateId() answers
+	 * false under the php handler and warns nothing.
+	 * Falsify: drop the CLI answer in regenerateId() -
+	 * session_regenerate_id() warns that no session is active.
+	 */
+	public function onTheCliThePhpHandlerMovesNothing(): bool
+	{
+		$session = $this->session(SessionService::HANDLER_PHP, []);
+		container()->injectObject($session);
+		
+		$warnings = [];
+		set_error_handler(static function(
+			int $level,
+			string $message,
+		) use (&$warnings): bool
+		{
+			$warnings[] = $message;
+			
+			return true;
+		});
+		try
+		{
+			$moved = $session->regenerateId();
+		}
+		finally
+		{
+			restore_error_handler();
+		}
+		
+		return $moved === false
+			&& $warnings === [];
 	}
 	
 	/**

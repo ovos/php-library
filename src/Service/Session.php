@@ -322,7 +322,11 @@ class Session extends Service
 	 * has run, the new id is the request's and its cookie is sent. A move
 	 * whose reply was lost is asked again, and answers a second try as it
 	 * answered the first; only when no try got a reply may it have run all
-	 * the same: the old id is ended then, and the browser keeps it
+	 * the same: the old id is ended then, and the browser keeps it.
+	 * The session starts first when nothing has started it yet, under
+	 * either handler: a move can be the request's first use of it (a login
+	 * by a remember-me token). On the CLI, where no session exists, it
+	 * answers false
 	 *
 	 * @throws Exception (json) when the id could not be changed
 	 * @see https://www.php.net/session_regenerate_id
@@ -331,9 +335,10 @@ class Session extends Service
 		bool $deleteOldSession = true,
 	): bool
 	{
+		$this->start();
+		
 		if($this->handler === self::HANDLER_JSON)
 		{
-			$this->start();
 			if($this->jsonHandler === null)
 			{
 				return false;
@@ -360,6 +365,12 @@ class Session extends Service
 			$this->sendCookie($sessionId);
 			
 			return true;
+		}
+		
+		// start() kept a local array there: no native session to move
+		if($this->request->isCli() === true)
+		{
+			return false;
 		}
 		
 		return session_regenerate_id($deleteOldSession);
