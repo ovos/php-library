@@ -241,7 +241,10 @@ class Session extends Service
 	 * Under json it answers false and sends no cookie when another request
 	 * has already ended the id (logout, or a regeneration of its own):
 	 * such a request keeps its id and isRetired() turns true; only
-	 * destroy() gives it a new one
+	 * destroy() gives it a new one. The session starts first when nothing
+	 * has started it yet, under either handler: a move can be the
+	 * request's first use of it (a login by a remember-me token). On the
+	 * CLI, where no session exists, it answers false
 	 *
 	 * @see https://www.php.net/session_regenerate_id
 	 */
@@ -249,9 +252,10 @@ class Session extends Service
 		bool $deleteOldSession = true,
 	): bool
 	{
+		$this->start();
+		
 		if($this->handler === self::HANDLER_JSON)
 		{
-			$this->start();
 			if($this->jsonHandler === null)
 			{
 				return false;
@@ -278,6 +282,12 @@ class Session extends Service
 			$this->sendCookie($sessionId);
 			
 			return true;
+		}
+		
+		// start() kept a local array there: no native session to move
+		if($this->request->isCli() === true)
+		{
+			return false;
 		}
 		
 		return session_regenerate_id($deleteOldSession);
