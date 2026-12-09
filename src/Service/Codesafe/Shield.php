@@ -144,6 +144,9 @@ class Shield
 	
 	protected ?Closure $report;
 	
+	/** the transport of a held request's question (hold()); null leaves it to the kernel */
+	protected ?Closure $ask;
+	
 	/** the request being served, where the kernel armed it (arm()); null for none */
 	protected static ?Armed $armed = null;
 	
@@ -158,9 +161,11 @@ class Shield
 		protected ?string $prefix = null,
 		?callable $http = null,
 		?callable $report = null,
+		?callable $ask = null,
 	)
 	{
 		$this->http = $http === null ? null : Closure::fromCallable($http);
+		$this->ask = $ask === null ? null : Closure::fromCallable($ask);
 		$this->report = $report === null ? null : Closure::fromCallable($report);
 	}
 	
@@ -291,6 +296,7 @@ class Shield
 			$this->report,
 			platforms: $this->platforms(),
 			callerTold: $this->callerTold(),
+			ask: $this->ask,
 		);
 	}
 	
@@ -538,6 +544,26 @@ class Shield
 	public static function witness(): ?Armed
 	{
 		return self::$armed;
+	}
+	
+	/**
+	 * The armed request held before the app runs it (Kernel::hold()): the
+	 * refusal where codesafe's signed answer refuses it, and the request is
+	 * armed no longer; null to let it run — also where the ruleset's hold
+	 * is off and the request is only reported
+	 */
+	public function hold(
+		Armed $armed,
+		Facts $facts,
+	): ?Verdict
+	{
+		$refusal = $this->isEnabled() ? $this->kernel()->hold($armed, $facts, $this->consent()) : null;
+		if($refusal !== null)
+		{
+			self::$armed = null;
+		}
+		
+		return $refusal;
 	}
 	
 	/**

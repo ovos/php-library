@@ -6,6 +6,7 @@ namespace Tests\Service\Codesafe;
 use Ovos\ArrayObject;
 use Ovos\Codesafe\Shield\Armed;
 use Ovos\Codesafe\Shield\Facts;
+use Ovos\Codesafe\Shield\Hold;
 use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Codesafe\Shield\Ruleset;
 use Ovos\Codesafe\Shield\Verdict;
@@ -58,6 +59,9 @@ class ShieldWitness extends Test
 	
 	/** @var list<array{0: string, 1: string, 2: array}> */
 	protected array $reports = [];
+	
+	/** @var list<array{0: string, 1: string, 2: array}> what the hold reported of the requests served */
+	protected array $holds = [];
 	
 	#[Internal]
 	public function prepare(): void
@@ -226,11 +230,62 @@ class ShieldWitness extends Test
 	}
 	
 	/**
+	 * RULE: a request the kernel holds is refused only where codesafe's
+	 * signed answer says so, before the action runs, with the plugin's 403
+	 * and rule 0, and that answer is neither baited nor witnessed; a pass,
+	 * a failure and a hold that is off let the action run, and the Sender
+	 * takes the kind `shield_hold`. Falsify: witness the refused request —
+	 * a refusal's own text is read as what the app answered.
+	 */
+	public function aHeldRequestIsRefusedBeforeTheActionOnlyOnCodesafesWord(): bool
+	{
+		$asked = 0;
+		$answers = static function(string $verdict, int $status = 200) use (&$asked): callable
+		{
+			return static function(string $url, array $headers, string $body) use ($verdict, $status, &$asked): array
+			{
+				$asked++;
+				$sig = Hold::sign(Hold::key('test-key'), $body, $verdict);
+				
+				return ['status' => $status, 'body' => (string)json_encode(['verdict' => $verdict, 'sig' => $sig])];
+			};
+		};
+		$run = function(array $limits, callable $ask, ?bool $authed = false): array
+		{
+			$this->reports = [];
+			$this->holds = [];
+			$query = ['id' => self::SQL, 'f' => '../../etc/passwd'];
+			$page = new Html("root:x:0:0:root:/root:/bin/bash\n");
+			[, , $refusal] = $this->served($query, $page, $authed, null, '/form', null, $limits, $ask);
+			$states = array_column(array_column($this->holds, 2), 'state');
+			$rule = $refusal?->getHeaders()[Plugin::HEADER_RULE]['value'] ?? null;
+			
+			$kinds = array_column($this->reports, 0);
+			
+			return [$refusal?->getHttpCode(), $rule, $states, $kinds, Subject::witness() === null];
+		};
+		$refused = $run(['hold' => true], $answers('refuse'));
+		$passed = $run(['hold' => true], $answers('pass'));
+		$failed = $run(['hold' => true], $answers('refuse', 500));
+		$before = $asked;
+		$off = $run([], $answers('refuse'));
+		$member = $run(['hold' => true], $answers('refuse'), true);
+		
+		return $refused === [403, '0', ['refused'], [], true]
+			&& $passed === [null, null, ['passed'], ['shield_landed'], true]
+			&& $failed === [null, null, ['failed'], ['shield_landed'], true]
+			&& $before === 3 && $asked === 3
+			&& $off[0] === null && $off[2] === ['would']
+			&& $member === [null, null, [], [], true]
+			&& in_array('shield_hold', Sender::SECURITY_KINDS, true);
+	}
+	
+	/**
 	 * One request through the plugin: judged as a caller authed() answers
 	 * for, $between run where the action would, then the way out over
 	 * $response. The response and what its headers and code were before
 	 *
-	 * @return array{0: Response, 1: array}
+	 * @return array{0: Response, 1: array, 2: ?Response}
 	 */
 	protected function served(
 		array $get,
@@ -239,9 +294,11 @@ class ShieldWitness extends Test
 		?callable $between = null,
 		string $uri = '/form',
 		?float $began = null,
+		array $limits = [],
+		?callable $ask = null,
 	): array
 	{
-		$subject = $this->subject(['detect' => true, 'enforce' => true], 'install-witness-' . uniqid());
+		$subject = $this->subject(['detect' => true, 'enforce' => true], 'install-witness-' . uniqid(), $ask);
 		$blocking = ['id' => 5, 'origin' => 'manual', 'finding' => '', 'cve' => '', 'field' => 'uri',
 			'op' => 'contains', 'value' => '/evil',
 			'ci' => true, 'mode' => Ruleset::MODE_PROVEN, 'expires_at' => null];
@@ -251,6 +308,7 @@ class ShieldWitness extends Test
 			'project' => 'p',
 			'rules' => [$blocking],
 		];
+		$payload+= $limits === [] ? [] : ['limits' => $limits];
 		$record = Ruleset::fromPayload($payload, time())->toRecord(Kernel::sealKey('test-key'));
 		$subject->kernel()->store()->write($record);
 		$plugin = new class extends Plugin
@@ -275,9 +333,10 @@ class ShieldWitness extends Test
 		$_SERVER = $server + $_SERVER;
 		$_GET = $get;
 		$_POST = [];
+		$refusal = null;
 		try
 		{
-			(fn(): ?Response => $this->judged($subject))->call($plugin);
+			$refusal = (fn(): ?Response => $this->judged($subject))->call($plugin);
 		}
 		finally
 		{
@@ -290,7 +349,7 @@ class ShieldWitness extends Test
 		$made = [$response->getHeaders(), $response->getHttpCode()];
 		(fn() => $this->witnessed($response))->call($plugin);
 		
-		return [$response, $made];
+		return [$response, $made, $refusal];
 	}
 	
 	protected function facts(
@@ -303,6 +362,7 @@ class ShieldWitness extends Test
 	protected function subject(
 		array $shield = ['detect' => true],
 		string $prefix = 'install-witness',
+		?callable $ask = null,
 	): Subject
 	{
 		$config = new ArrayObject([
@@ -315,8 +375,15 @@ class ShieldWitness extends Test
 			static fn(): array => ['status' => 304, 'headers' => [], 'body' => ''],
 			function(string $kind, string $message, array $extra): void
 			{
+				// what the hold says of a request is kept apart from what the witnesses say
+				if($kind === Hold::KIND)
+				{
+					$this->holds[] = [$kind, $message, $extra];
+					
+					return;
+				}
 				$this->reports[] = [$kind, $message, $extra];
-			});
+			}, $ask);
 		$this->paths[] = $subject->file();
 		
 		return $subject;

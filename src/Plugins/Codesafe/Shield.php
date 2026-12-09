@@ -148,6 +148,16 @@ class Shield extends Plugin
 			$began = $_SERVER['REQUEST_TIME_FLOAT'] ?? null;
 			$this->armed = $shield->arm($facts, $verdict, is_numeric($began) ? (float)$began : null);
 		}
+		// before the action runs: only codesafe's signed refusal of this request ends it here
+		$held = $this->armed === null ? null : $shield->hold($this->armed, $facts);
+		if($held !== null)
+		{
+			// a refusal is neither baited nor witnessed on the way out
+			$this->armed = null;
+			$this->passed = null;
+			
+			return self::response(0, $held->status());
+		}
 		
 		return null;
 	}

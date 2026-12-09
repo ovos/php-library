@@ -268,6 +268,8 @@ class Sender extends Service
 		'shield_rate',
 		// a request the Shield let pass and then saw land: what the app did with it
 		'shield_landed',
+		// a request the Shield would hold, or held and asked codesafe about
+		'shield_hold',
 	];
 	
 	/**
