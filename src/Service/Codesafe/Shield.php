@@ -226,11 +226,18 @@ class Shield
 	 */
 	public function file(): string
 	{
-		$dir = trim((string)($this->shieldConfig()['dir'] ?? ''));
-		if($dir === '')
-		{
-			$dir = rtrim(sys_get_temp_dir(), '/\\') . '/' . self::DIR;
-		}
+		return $this->beside('shield');
+	}
+	
+	/**
+	 * A record of this install kept beside the kernel's: file()'s folder, made where it is missing, and its
+	 * name under another first word
+	 */
+	public function beside(
+		string $word,
+	): string
+	{
+		$dir = $this->places('')[0];
 		// a folder that cannot be made or written (a file in its place, one another user of a shared temp dir made) falls
 		// back to the temp dir itself
 		if((is_dir($dir) === false && @mkdir($dir, 0700, true) === false) || is_writable($dir) === false)
@@ -238,7 +245,36 @@ class Shield
 			$dir = rtrim(sys_get_temp_dir(), '/\\');
 		}
 		
-		return rtrim($dir, '/\\') . '/shield-' . substr(hash('sha256', $this->keyPrefix() . '|' . (string)$this->config?->key), 0, 16) . '.json';
+		return rtrim($dir, '/\\') . '/' . $this->named($word);
+	}
+	
+	/**
+	 * Where beside() may have put a record, the folder it tries first and the one it falls back to, and
+	 * nothing made: the command line reads what the web's PHP wrote, and a folder it made would be its
+	 * user's, which the web's cannot write. With '' the folders themselves
+	 *
+	 * @return list<string>
+	 */
+	public function places(
+		string $word,
+	): array
+	{
+		$temp = rtrim(sys_get_temp_dir(), '/\\');
+		$dir = trim((string)($this->shieldConfig()['dir'] ?? ''));
+		$dir = $dir === '' ? $temp . '/' . self::DIR : rtrim($dir, '/\\');
+		$name = $word === '' ? '' : '/' . $this->named($word);
+		
+		return [$dir . $name, $temp . $name];
+	}
+	
+	/** a record's file name: its first word, then the install's prefix and key as 16 hex characters */
+	protected function named(
+		string $word,
+	): string
+	{
+		$install = hash('sha256', $this->keyPrefix() . '|' . (string)$this->config?->key);
+		
+		return $word . '-' . substr($install, 0, 16) . '.json';
 	}
 	
 	public function kernel(): Kernel

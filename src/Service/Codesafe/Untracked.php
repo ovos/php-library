@@ -178,6 +178,9 @@ final class Untracked
 	
 	public const array GIT_COMMAND = ['git', '--no-optional-locks', 'ls-files', '--others', '--exclude-standard', '-z'];
 	
+	/** every path the repository holds, read from the index alone */
+	public const array GIT_TRACKED_COMMAND = ['git', '--no-optional-locks', 'ls-files', '-z'];
+	
 	public const array GIT_DIFF_COMMAND = ['git', '--no-optional-locks', '-c', 'core.fileMode=false', 'diff', '--no-renames', '--name-status', '-z', 'HEAD'];
 	
 	public const array SVN_COMMAND = ['svn', 'status', '--non-interactive'];
@@ -270,7 +273,8 @@ final class Untracked
 	 * codesafe's report — or null when nothing can be known
 	 *
 	 * @param array{vcs?: string, web?: list<string>, mode?: string, release?: string,
-	 *   environment?: string, timeout_ms?: int} $options
+	 *   environment?: string, timeout_ms?: int, ini?: array<string, string|bool>} $options `ini`: the web's
+	 *   PHP settings (Compiled::ini()), sent as `posture.ini` where given: the command line's own are never sent
 	 */
 	public function scan(
 		string $root,
@@ -317,6 +321,12 @@ final class Untracked
 		$web = self::webDirs(is_array($options['web'] ?? null) ? $options['web'] : self::WEB_DEFAULT);
 		$built = self::findings($changes, $root, $web);
 		$files = count($changes['untracked']) + count($changes['modified']) + count($changes['missing']);
+		$posture = ['working_copy' => $vcs, 'vcs_exposed' => self::exposed($root, $vcs, $web)];
+		
+		if(is_array($options['ini'] ?? null) && $options['ini'] !== [])
+		{
+			$posture['ini'] = $options['ini'];
+		}
 		
 		return [
 			'v' => 1,
@@ -358,11 +368,32 @@ final class Untracked
 				],
 			],
 			'findings' => $built['findings'],
-			'posture' => [
-				'working_copy' => $vcs,
-				'vcs_exposed' => self::exposed($root, $vcs, $web),
-			],
+			'posture' => $posture,
 		];
+	}
+	
+	/**
+	 * Every path the repository holds, or null where it cannot be known: under svn, whose list is the
+	 * server's, and where git did not answer. Asked by the compiled-script sweep, which must tell a file the
+	 * repository ignores from one it ships
+	 *
+	 * @return ?list<string>
+	 */
+	public function tracked(
+		string $root,
+		string $vcs,
+		int $timeoutMs = self::TIMEOUT_MS,
+	): ?array
+	{
+		if($vcs !== self::GIT)
+		{
+			return null;
+		}
+		
+		$root = rtrim(str_replace('\\', '/', $root), '/');
+		$listed = ($this->runner)(self::GIT_TRACKED_COMMAND, $root, max(1000, $timeoutMs));
+		
+		return $listed === null ? null : self::parseGit($listed);
 	}
 	
 	/**
@@ -895,7 +926,7 @@ final class Untracked
 	 * A relative path codesafe will take: trimmed, no `./` prefix, not
 	 * absolute, no control characters, no `..` segment — null otherwise
 	 */
-	protected static function cleanPath(
+	public static function cleanPath(
 		string $path,
 	): ?string
 	{
@@ -926,7 +957,7 @@ final class Untracked
 	 *
 	 * @param list<string> $web
 	 */
-	protected static function reachable(
+	public static function reachable(
 		string $path,
 		array $web,
 	): bool
