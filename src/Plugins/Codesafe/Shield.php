@@ -4,7 +4,9 @@ declare(strict_types=1);
 namespace Ovos\Plugins\Codesafe;
 
 use Ovos\Codesafe\Shield\Facts;
+use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Controller\Plugin;
+use Ovos\Response;
 use Ovos\Response\Html;
 use Ovos\Service\Codesafe\Sender;
 use Ovos\Service\Codesafe\Shield as Service;
@@ -31,7 +33,9 @@ use function max;
  * are on unless set to no (see the Service). Who is signed in is read when
  * it runs (authed()): after the plugin that sets the app's user; what that
  * user may do only where the app answers can(), and whether a browser
- * session proved them only where it answers session().
+ * session proved them only where it answers session(). On the way out an
+ * answer no page cache keeps carries codesafe's decoy path in a header
+ * (baited()), for a caller the app says is not signed in.
  * Inert on the CLI and whenever the Service says it is not enabled; fails
  * open on anything thrown — the shield may never be why a page does not
  * load.
@@ -43,6 +47,12 @@ class Shield extends Plugin
 	public const string SYMBOL = 'shield';
 	
 	public const string HEADER_RULE = 'X-Shield-Rule';
+	
+	/** the service that judged this request and passed it; null for none */
+	protected ?Service $shield = null;
+	
+	/** the request as that service read it, kept for the decoy's header on the way out (baited()) */
+	protected ?Facts $passed = null;
 	
 	#[Override]
 	public function preDispatch(): void
@@ -63,16 +73,76 @@ class Shield extends Plugin
 			{
 				return;
 			}
-			$verdict = $shield->judge($this->facts($shield));
-			if($verdict->isBlock() && $verdict->rule !== null)
+			$refusal = $this->judged($shield);
+			if($refusal !== null)
 			{
-				$this->app->setResponse(self::response((int)$verdict->rule['id'], $verdict->status(), $verdict->retryAfter));
+				$this->app->setResponse($refusal);
 				$this->getController()->setDispatched(true);
 			}
 		}
 		catch(Throwable)
 		{
 			// fail open: served as if the shield were not there
+		}
+	}
+	
+	#[Override]
+	public function postDispatch(): void
+	{
+		try
+		{
+			$this->baited($this->app->getResponse());
+		}
+		catch(Throwable)
+		{
+			// the answer goes out as the app made it
+		}
+	}
+	
+	/**
+	 * The request judged by $shield: the refusal where a rule blocks it,
+	 * else null, and a request that is not blocked is kept for the way out
+	 * (baited())
+	 */
+	protected function judged(
+		Service $shield,
+	): ?Html
+	{
+		$facts = $this->facts($shield);
+		$verdict = $shield->judge($facts);
+		if($verdict->isBlock() && $verdict->rule !== null)
+		{
+			return self::response((int)$verdict->rule['id'], $verdict->status(), $verdict->retryAfter);
+		}
+		if($verdict->isBlock())
+		{
+			return null;
+		}
+		$this->shield = $shield;
+		$this->passed = $facts;
+		
+		return null;
+	}
+	
+	/**
+	 * $response with codesafe's decoy path in the header Kernel::HEADER_BAIT
+	 * where one is handed (Service::bait()): the request was judged and not
+	 * blocked, and the app says the caller is not signed in — asked now,
+	 * after the action, which may have signed them in. An app that cannot
+	 * say who is signed in hands none. The path stands at the host's root
+	 */
+	protected function baited(
+		Response $response,
+	): void
+	{
+		if($this->shield === null || $this->passed === null || $this->authed() !== false)
+		{
+			return;
+		}
+		$bait = $this->shield->bait($this->passed, $response->getHttpCode());
+		if($bait !== null)
+		{
+			$response->setHeader(Kernel::HEADER_BAIT, $bait);
 		}
 	}
 	

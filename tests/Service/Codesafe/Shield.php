@@ -12,6 +12,8 @@ use Ovos\Codesafe\Shield\Ruleset;
 use Ovos\Codesafe\Shield\Verdict;
 use Ovos\Codesafe\Shield\Wordpress;
 use Ovos\Plugins\Codesafe\Shield as Plugin;
+use Ovos\Response;
+use Ovos\Response\Html;
 use Ovos\Service\Codesafe\Shield as Subject;
 use Ovos\Test;
 use Ovos\Test\Internal;
@@ -25,6 +27,7 @@ use function function_exists;
 use function in_array;
 use function is_file;
 use function ksort;
+use function preg_match;
 use function str_contains;
 use function str_repeat;
 use function str_starts_with;
@@ -582,6 +585,152 @@ class Shield extends Test
 			&& $kinds(['authed' => false]) === [false, Kernel::KINDS . ',' . Kernel::KIND_CALLER_UNKNOWN]
 			&& $kinds([]) === [null, Kernel::KINDS]
 			&& $kinds(['authed' => 'maybe']) === [null, Kernel::KINDS];
+	}
+	
+	/**
+	 * RULE: the service hands codesafe's decoy only while the shield is on:
+	 * the path for the app's robots answer is the kernel's for the project's
+	 * key, the same for every reader, and a caller's path holds it and this
+	 * hour's suffix for the caller's address; with detect off, under kill or
+	 * with the transport off both are nothing. Falsify: hand the path with the shield off — an app
+	 * whose owner switched it off still shows a path no rule watches.
+	 */
+	public function theServiceHandsTheDecoyOnlyWhileTheShieldIsOn(): bool
+	{
+		$post = new Facts('POST', '/x', 'Mozilla/5.0', '203.0.113.9');
+		$on = $this->subject(['detect' => true], 'install-decoy-' . uniqid());
+		$off = $this->subject(['detect' => false], 'install-decoy-' . uniqid());
+		$killed = $this->subject(['detect' => true, 'kill' => true], 'install-decoy-' . uniqid());
+		// the transport switched off: nothing is reported, so nothing is shown
+		$unplugged = $this->subject(['detect' => true], 'install-decoy-' . uniqid(), 304, ['enabled' => false]);
+		$word = Kernel::decoyWord('test-key');
+		$handed = (string)$on->bait($post, 200);
+		// this hour's, or the one before where the test began at an hour's last moment
+		$suffixes = [
+			Kernel::decoySuffix('test-key', '203.0.113.9', time()),
+			Kernel::decoySuffix('test-key', '203.0.113.9', time() - 3600),
+		];
+		
+		return strlen($word) === 16
+			&& $on->decoyPath() === '/_debug/' . $word
+			&& str_starts_with($handed, '/_debug/' . $word)
+			&& in_array(substr($handed, strlen('/_debug/' . $word)), $suffixes, true)
+			&& $on->bait(new Facts('GET', '/x', 'Mozilla/5.0', '203.0.113.9'), 200) === null
+			&& $off->decoyPath() === ''
+			&& $off->bait($post, 200) === null
+			&& $killed->decoyPath() === ''
+			&& $killed->bait($post, 200) === null
+			&& $unplugged->decoyPath() === ''
+			&& $unplugged->bait($post, 200) === null;
+	}
+	
+	/**
+	 * RULE: on the way out the plugin puts the decoy's path into
+	 * X-Debug-Link for a caller the app says is not signed in, on an answer
+	 * no page cache keeps: a POST's, and a GET's from status 400 on. A GET
+	 * answered 200, a redirect, a caller who is signed in by the time the
+	 * action ended, an app that cannot say who is signed in, a request the
+	 * shield refused and one it never judged get none, and the response is
+	 * otherwise as the app made it. Falsify: hand it where authed() has no
+	 * answer — an app with its own sign-in shows every signed-in person a
+	 * path whose touch lists their address.
+	 */
+	public function thePluginHandsTheDecoyOnTheWayOutToACallerTheAppSaysIsNoOne(): bool
+	{
+		$blocking = $this->rule(5, 'uri', 'contains', '/evil', Ruleset::MODE_PROVEN);
+		$payload = [
+			'contract' => Ruleset::CONTRACT,
+			'dialect' => Ruleset::DIALECT,
+			'project' => 'p',
+			'rules' => [$blocking],
+		];
+		// one request through a plugin whose authed() answers $before at the judgement and $after on the way out,
+		// answered with $status: the header it was handed ('' for none), the refusal's status (0 for none), and
+		// whether the response's other headers and its code stayed
+		$sent = function(
+			string $method,
+			string $uri,
+			int $status,
+			?bool $before,
+			?bool $after,
+			bool $judge = true,
+		) use ($payload): array
+		{
+			$subject = $this->subject(['detect' => true, 'enforce' => true], 'install-bait-' . uniqid());
+			$record = Ruleset::fromPayload($payload, time())->toRecord(Kernel::sealKey('test-key'));
+			$subject->kernel()->store()->write($record);
+			$plugin = new class extends Plugin
+			{
+				public ?bool $answer = null;
+				
+				protected function authed(): ?bool
+				{
+					return $this->answer;
+				}
+			};
+			$plugin->answer = $before;
+			$saved = [$_SERVER, $_GET, $_POST];
+			$server = [
+				'REQUEST_METHOD' => $method,
+				'REQUEST_URI' => $uri,
+				'HTTP_USER_AGENT' => 'Mozilla/5.0',
+				'REMOTE_ADDR' => '203.0.113.9',
+			];
+			$_SERVER = $server + $_SERVER;
+			$_GET = [];
+			$_POST = [];
+			try
+			{
+				$refusal = $judge ? (fn(): ?Response => $this->judged($subject))->call($plugin) : null;
+			}
+			finally
+			{
+				[$_SERVER, $_GET, $_POST] = $saved;
+			}
+			$plugin->answer = $after;
+			$response = (new Html('made by the app'))->setHttpCode($status)->setHeader('X-App', 'kept');
+			$made = $response->getHeaders();
+			(fn() => $this->baited($response))->call($plugin);
+			$headers = $response->getHeaders();
+			$bait = (string)($headers[Kernel::HEADER_BAIT]['value'] ?? '');
+			unset($headers[Kernel::HEADER_BAIT]);
+			$untouched = $headers === $made && isset($made['X-App']) && $response->getHttpCode() === $status;
+			// the hook itself, on the app's own response, which may be this one
+			$own = (fn(): Response => $this->app->getResponse())->call($plugin);
+			$own->clearHeader(Kernel::HEADER_BAIT);
+			$plugin->postDispatch();
+			$hooked = (string)($own->getHeaders()[Kernel::HEADER_BAIT]['value'] ?? '');
+			$own->clearHeader(Kernel::HEADER_BAIT);
+			
+			return [$bait, $refusal?->getHttpCode() ?? 0, $untouched, $hooked];
+		};
+		$path = '~^/_debug/' . Kernel::decoyWord('test-key') . '[0-9a-f]{7}\z~';
+		[$posted, , $kept, $hooked] = $sent('POST', '/form', 200, false, false);
+		[$missing] = $sent('GET', '/nothing', 404, false, false);
+		$none = [
+			'a page' => $sent('GET', '/page', 200, false, false),
+			'a redirect' => $sent('POST', '/form', 302, false, false),
+			'signed in' => $sent('POST', '/form', 200, true, true),
+			'signed in by the action' => $sent('POST', '/login', 200, false, true),
+			'an app that cannot say' => $sent('POST', '/form', 200, null, null),
+			'refused' => $sent('POST', '/evil', 403, false, false),
+			'never judged' => $sent('POST', '/form', 200, false, false, false),
+		];
+		foreach($none as [$bait, , $untouched])
+		{
+			if($bait !== '' || $untouched === false)
+			{
+				return false;
+			}
+		}
+		
+		return preg_match($path, $posted) === 1
+			&& $kept
+			&& $hooked === $posted
+			&& $none['signed in'][3] === ''
+			&& preg_match($path, $missing) === 1
+			&& $none['refused'][1] === 403
+			&& $none['a page'][1] === 0;
 	}
 	
 	/**

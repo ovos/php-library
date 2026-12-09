@@ -473,6 +473,30 @@ class Shield
 	}
 	
 	/**
+	 * The decoy's path to hand the caller of $facts in the response header
+	 * Kernel::HEADER_BAIT, at the answer's $status (Kernel::bait()): a path
+	 * the app does not serve, which codesafe watches for. null where none is
+	 * handed, and while the shield is not enabled
+	 */
+	public function bait(
+		Facts $facts,
+		?int $status = null,
+	): ?string
+	{
+		return $this->isEnabled() ? $this->kernel()->bait($facts, $this->consent(), $status) : null;
+	}
+	
+	/**
+	 * The decoy's path for the app's robots answer, as `Disallow: <path>`:
+	 * the same for every reader. An app served under a folder puts the
+	 * folder before it; '' while the shield is not enabled
+	 */
+	public function decoyPath(): string
+	{
+		return $this->isEnabled() ? Kernel::decoyPath((string)$this->config?->key) : '';
+	}
+	
+	/**
 	 * The rules' hits of one minute as rollup fields — `so:<id>` observed,
 	 * `sb:<id>` blocked, and a vpatch's evidence: `se:<id>` reached,
 	 * `sm:<id>` matched, `sa:<id>` matched signed in, `sp:<id>` let through
