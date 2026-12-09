@@ -8,6 +8,7 @@ use Ovos\Application;
 use Ovos\ArrayObject;
 use Ovos\Cache\Prefixer;
 use Ovos\Client;
+use Ovos\Codesafe\Shield\Armed;
 use Ovos\Codesafe\Shield\Consent;
 use Ovos\Codesafe\Shield\Facts;
 use Ovos\Codesafe\Shield\Kernel;
@@ -142,6 +143,9 @@ class Shield
 	protected ?Closure $http;
 	
 	protected ?Closure $report;
+	
+	/** the request being served, where the kernel armed it (arm()); null for none */
+	protected static ?Armed $armed = null;
 	
 	/**
 	 * @param ?ArrayObject $config the `codesafe` config block (Sender::configOf)
@@ -506,6 +510,49 @@ class Shield
 		}
 		
 		return $this->kernel()->handle($facts, $this->consent());
+	}
+	
+	/**
+	 * The request armed, after judge() let it pass (Kernel::arm()): what the
+	 * app's witnesses speak to until landed(). null where the kernel arms
+	 * nothing, and while the shield is not enabled. $started is when the
+	 * request began, in seconds
+	 */
+	public function arm(
+		Facts $facts,
+		Verdict $verdict,
+		?float $started = null,
+	): ?Armed
+	{
+		self::$armed = $this->isEnabled() ? $this->kernel()->arm($facts, $this->consent(), $verdict, $started) : null;
+		
+		return self::$armed;
+	}
+	
+	/**
+	 * The armed request being served, for the witnesses only the app has: a
+	 * statement it sends (Armed::statement()), a URL it asks for
+	 * (fetched()), a change of its users or its sign-up (user()). null while
+	 * nothing is armed: `Shield::witness()?->fetched($url)` costs nothing then
+	 */
+	public static function witness(): ?Armed
+	{
+		return self::$armed;
+	}
+	
+	/**
+	 * What the witnesses of an armed request saw, reported once through the
+	 * Sender (Kernel::landed()); the request is armed no longer. Whether a
+	 * report went out
+	 */
+	public function landed(
+		Armed $armed,
+		Facts $facts,
+	): bool
+	{
+		self::$armed = null;
+		
+		return $this->isEnabled() && $this->kernel()->landed($armed, $facts);
 	}
 	
 	/**

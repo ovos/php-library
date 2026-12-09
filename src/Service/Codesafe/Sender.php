@@ -266,6 +266,8 @@ class Sender extends Service
 		'shield_observe',
 		'shield_block',
 		'shield_rate',
+		// a request the Shield let pass and then saw land: what the app did with it
+		'shield_landed',
 	];
 	
 	/**

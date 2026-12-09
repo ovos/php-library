@@ -3,9 +3,11 @@ declare(strict_types=1);
 
 namespace Ovos\Plugins\Codesafe;
 
+use Ovos\Codesafe\Shield\Armed;
 use Ovos\Codesafe\Shield\Facts;
 use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Controller\Plugin;
+use Ovos\Pdo\Profiler\Collector;
 use Ovos\Response;
 use Ovos\Response\Html;
 use Ovos\Service\Codesafe\Sender;
@@ -13,7 +15,11 @@ use Ovos\Service\Codesafe\Shield as Service;
 use Override;
 use Throwable;
 
+use function class_exists;
+use function is_numeric;
 use function max;
+use function strcasecmp;
+use function stripos;
 
 /**
  * The Shield's controller plugin: the request is judged before the action
@@ -35,7 +41,9 @@ use function max;
  * user may do only where the app answers can(), and whether a browser
  * session proved them only where it answers session(). On the way out an
  * answer no page cache keeps carries codesafe's decoy path in a header
- * (baited()), for a caller the app says is not signed in.
+ * (baited()), for a caller the app says is not signed in. A request of
+ * such a caller that carries an attack's marks is armed, and what the app
+ * then did with it is reported once (witnessed()).
  * Inert on the CLI and whenever the Service says it is not enabled; fails
  * open on anything thrown — the shield may never be why a page does not
  * load.
@@ -48,11 +56,17 @@ class Shield extends Plugin
 	
 	public const string HEADER_RULE = 'X-Shield-Rule';
 	
+	/** the statements of one request the database witness reads at most */
+	public const int STATEMENTS_MAX = 256;
+	
 	/** the service that judged this request and passed it; null for none */
 	protected ?Service $shield = null;
 	
 	/** the request as that service read it, kept for the decoy's header on the way out (baited()) */
 	protected ?Facts $passed = null;
+	
+	/** the request armed, where the kernel armed it (Service::arm()); null for none */
+	protected ?Armed $armed = null;
 	
 	#[Override]
 	public function preDispatch(): void
@@ -97,6 +111,14 @@ class Shield extends Plugin
 		{
 			// the answer goes out as the app made it
 		}
+		try
+		{
+			$this->witnessed($this->app->getResponse());
+		}
+		catch(Throwable)
+		{
+			// a witness never changes the answer
+		}
 	}
 	
 	/**
@@ -120,6 +142,12 @@ class Shield extends Plugin
 		}
 		$this->shield = $shield;
 		$this->passed = $facts;
+		// an app that cannot say who is signed in has no request of no one
+		if($this->authed() === false)
+		{
+			$began = $_SERVER['REQUEST_TIME_FLOAT'] ?? null;
+			$this->armed = $shield->arm($facts, $verdict, is_numeric($began) ? (float)$began : null);
+		}
 		
 		return null;
 	}
@@ -144,6 +172,64 @@ class Shield extends Plugin
 		{
 			$response->setHeader(Kernel::HEADER_BAIT, $bait);
 		}
+	}
+	
+	/**
+	 * What the app did with an armed request, told to its witnesses and
+	 * reported once (Service::landed()): the statements the profiler kept,
+	 * where the app runs one, an HTML response's content, and the time the
+	 * request took. Reads only; $response goes out as the app made it
+	 */
+	protected function witnessed(
+		Response $response,
+	): void
+	{
+		$armed = $this->armed;
+		$this->armed = null;
+		if($this->shield === null || $this->passed === null || $armed === null)
+		{
+			return;
+		}
+		// the profiler's class is loaded only where a connection uses it
+		if($armed->wants(Armed::DATABASE) && class_exists(Collector::class, false))
+		{
+			$read = 0;
+			foreach(Collector::getInstance()->getQueries() as $query)
+			{
+				if($read >= self::STATEMENTS_MAX)
+				{
+					break;
+				}
+				$read++;
+				$armed->statement((string)$query['sql']);
+			}
+		}
+		if($armed->wants(Armed::CONTENT) && $response instanceof Html)
+		{
+			$armed->answered(self::isHtml($response), (string)$response->get());
+		}
+		$armed->took();
+		$this->shield->landed($armed, $this->passed);
+	}
+	
+	/**
+	 * Whether a response goes out as HTML: its Content-Type says so, or it
+	 * names none. Of a name set in two spellings the last one is sent
+	 */
+	protected static function isHtml(
+		Response $response,
+	): bool
+	{
+		$html = true;
+		foreach($response->getHeaders() as $name => $header)
+		{
+			if(strcasecmp((string)$name, 'Content-Type') === 0)
+			{
+				$html = stripos((string)($header['value'] ?? ''), 'html') !== false;
+			}
+		}
+		
+		return $html;
 	}
 	
 	/**
