@@ -22,18 +22,22 @@ use function array_column;
 use function array_filter;
 use function array_keys;
 use function basename;
+use function chmod;
 use function count;
 use function file_get_contents;
 use function file_put_contents;
 use function function_exists;
 use function getmypid;
+use function glob;
 use function gmdate;
 use function hash_hmac;
 use function in_array;
 use function is_bool;
 use function is_dir;
 use function is_file;
+use function is_link;
 use function is_string;
+use function is_writable;
 use function json_decode;
 use function mkdir;
 use function preg_match;
@@ -46,6 +50,7 @@ use function str_repeat;
 use function str_replace;
 use function strlen;
 use function substr;
+use function symlink;
 use function sys_get_temp_dir;
 use function time;
 use function unlink;
@@ -510,6 +515,65 @@ class Compiled extends Test
 			&& Sweep::read($this->base . '/store/none.json') === null
 			&& Sweep::read($this->base . '/store/big.json') === null
 			&& Sweep::read($this->base . '/store') === null;
+	}
+	
+	/**
+	 * RULE: the file is written whatever way its folder is named: through
+	 * `..`, with a doubled separator, and through a link to the folder where
+	 * one can be made. A link standing at the name is replaced and never
+	 * followed, and a folder this user may not write answers false and
+	 * leaves nothing in the temp folder.
+	 * Falsify: hold the new file's folder against the name as it was given —
+	 * a record folder set through a release link never keeps a snapshot.
+	 */
+	public function theFileIsWrittenHoweverItsFolderIsNamed(): bool
+	{
+		$store = $this->base . '/store';
+		$dots = Sweep::write($this->base . '/wc/../store/dots.json', 'dots');
+		$doubled = Sweep::write($this->base . '//store/doubled.json', 'doubled');
+		$named = Sweep::read($store . '/dots.json') === 'dots' && Sweep::read($store . '/doubled.json') === 'doubled';
+		$link = $this->base . '/linked';
+		$elsewhere = $this->base . '/elsewhere.txt';
+		$linked = true;
+		$replaced = true;
+		
+		// Windows makes a link only for a user who holds that right
+		if(@symlink($store, $link))
+		{
+			file_put_contents($elsewhere, 'not ours');
+			symlink($elsewhere, $store . '/at-name.json');
+			$linked = Sweep::write($link . '/linked.json', 'linked')
+				&& Sweep::read($store . '/linked.json') === 'linked';
+			$replaced = Sweep::write($store . '/at-name.json', 'ours')
+				&& is_link($store . '/at-name.json') === false
+				&& file_get_contents($elsewhere) === 'not ours';
+			// removed here: a link to a folder is a file to Linux and a folder to Windows, a folder to remove() on both
+			@unlink($link) || @rmdir($link);
+		}
+		
+		$sealed = $this->base . '/sealed';
+		mkdir($sealed, 0500);
+		$denied = true;
+		$left = true;
+		
+		// where the mode binds this user (neither root nor Windows), tempnam() falls back to the system's temp folder
+		if(is_writable($sealed) === false)
+		{
+			$temp = sys_get_temp_dir();
+			$before = count((array)glob($temp . '/cmp*'));
+			$denied = Sweep::write($sealed . '/denied.json', 'x') === false;
+			$left = count((array)glob($temp . '/cmp*')) === $before;
+		}
+		
+		chmod($sealed, 0700);
+		
+		return $dots
+			&& $doubled
+			&& $named
+			&& $linked
+			&& $replaced
+			&& $denied
+			&& $left;
 	}
 	
 	/**

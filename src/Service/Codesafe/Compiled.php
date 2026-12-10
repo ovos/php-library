@@ -35,6 +35,7 @@ use function opcache_get_status;
 use function preg_match;
 use function preg_replace;
 use function random_bytes;
+use function realpath;
 use function rename;
 use function rtrim;
 use function str_replace;
@@ -49,6 +50,7 @@ use function trim;
 use function unlink;
 use function usort;
 
+use const DIRECTORY_SEPARATOR;
 use const JSON_INVALID_UTF8_SUBSTITUTE;
 use const JSON_UNESCAPED_SLASHES;
 use const PHP_VERSION;
@@ -467,7 +469,8 @@ class Compiled
 	 * A file's content put in its place whole: written to a new file of its
 	 * own in the same folder, readable by its owner alone, then renamed over
 	 * the name, so a reader never sees half of it and a link standing at the
-	 * name is replaced, not followed
+	 * name is replaced, not followed. The folder is taken as the system
+	 * resolves it, so one named through a link or `..` is written as any other
 	 */
 	public static function write(
 		string $file,
@@ -476,9 +479,18 @@ class Compiled
 	{
 		try
 		{
-			$temp = @tempnam(dirname($file), 'cmp');
+			// the folder by the name the system resolves it to, which is the name tempnam() answers its file by:
+			// a link, `..` or another letter case in the name given would read as another folder
+			$folder = realpath(dirname($file));
 			
-			if($temp === false || dirname(str_replace('\\', '/', $temp)) !== dirname(str_replace('\\', '/', $file)))
+			if($folder === false)
+			{
+				return false;
+			}
+			
+			$temp = @tempnam($folder, 'cmp');
+			
+			if($temp === false || dirname($temp) !== $folder)
 			{
 				// tempnam() answers a file in the system's temp folder where it cannot write the one asked for
 				$temp !== false && @unlink($temp);
@@ -487,7 +499,9 @@ class Compiled
 			}
 			
 			@chmod($temp, 0600);
-			$written = @file_put_contents($temp, $content) === strlen($content) && @rename($temp, $file);
+			// renamed inside the folder the new file is in, whatever a link in the name given names by now
+			$written = @file_put_contents($temp, $content) === strlen($content)
+				&& @rename($temp, $folder . DIRECTORY_SEPARATOR . basename($file));
 			$written || @unlink($temp);
 			
 			return $written;
