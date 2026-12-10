@@ -6,6 +6,7 @@ namespace Tests\Service\Codesafe;
 use Ovos\ArrayObject;
 use Ovos\Client;
 use Ovos\Codesafe\Shield\Facts;
+use Ovos\Codesafe\Shield\Hold;
 use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Codesafe\Shield\Platform;
 use Ovos\Codesafe\Shield\Ruleset;
@@ -15,19 +16,29 @@ use Ovos\Plugins\Codesafe\Shield as Plugin;
 use Ovos\Response;
 use Ovos\Response\Html;
 use Ovos\Service\Codesafe\Shield as Subject;
+use Ovos\Service\Logger;
 use Ovos\Test;
 use Ovos\Test\Internal;
+use ReflectionProperty;
 
 use function apcu_enabled;
 use function array_fill;
+use function array_filter;
 use function array_map;
+use function array_unique;
 use function class_exists;
 use function count;
+use function dechex;
 use function function_exists;
+use function implode;
 use function in_array;
 use function is_file;
 use function ksort;
+use function ord;
 use function preg_match;
+use function preg_match_all;
+use function rawurlencode;
+use function rtrim;
 use function str_contains;
 use function str_repeat;
 use function str_starts_with;
@@ -56,6 +67,14 @@ if(class_exists(Kernel::class, false) === false)
  */
 class Shield extends Test
 {
+	/** a JWT, a UUID, a hash and a generated key, as a path carries them */
+	protected const array TOKENS = [
+		'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk',
+		'3f2504e0-4f89-11d3-9a0c-0305e82c3301',
+		'9a7da2719ac2b3c12f911ef821fcfcbfc317914b',
+		'NCK4HYFTDw11vpCJTGU1FRXmGvAXFcYd',
+	];
+	
 	/** @var list<string> */
 	protected array $paths = [];
 	
@@ -901,5 +920,112 @@ class Shield extends Test
 			&& $capableFacts->can('edit_posts') === true && $capable->isBlock() && ($capable->rule['id'] ?? null) === 11
 			&& count($capableReports) === 1 && $capableReports[0][0] === Verdict::KIND_BLOCK && $confirmed === false
 			&& $refused === [true, true, true, true, true, true, true] && $kept === array_fill(0, 8, [[], []]);
+	}
+	
+	/**
+	 * RULE: the question the kernel puts about a held request keeps
+	 * nothing in its URI that the Logger takes out of a report's URL
+	 * (removeFromUrl()): under every name the Logger's lists hold, in each
+	 * place a URL carries a named secret (secretShapes()), and for a token
+	 * in the path. The names are read from the Logger's own lists, so a
+	 * name added there is asked of the question here. Falsify: add a
+	 * pattern to the Logger's list alone — its value leaves the site in
+	 * the question.
+	 */
+	public function theQuestionKeepsNothingTheLoggerTakesOutOfAUrl(): bool
+	{
+		$logger = new Logger;
+		$patterns = new ReflectionProperty(Logger::class, 'remove');
+		$queryNames = new ReflectionProperty(Logger::class, 'queryNames');
+		$rule = implode(' ', $patterns->getValue($logger)) . ' ' . implode(' ', $queryNames->getValue($logger));
+		preg_match_all('~[A-Za-z0-9]{2,}~', $rule, $found);
+		$words = $found[0];
+		// each word of the rule, and each with the next: `api` and `key` make `apikey`, `api_key` and `api-key`;
+		// each without a last `s` too, as `codes?` names `code`
+		$names = $words;
+		foreach($words as $at => $word)
+		{
+			foreach(['', '_', '-'] as $glue)
+			{
+				$names[] = $word . $glue . ($words[$at + 1] ?? '');
+			}
+		}
+		foreach($names as $name)
+		{
+			$names[] = rtrim($name, 's');
+		}
+		$names = array_filter($names, static fn(string $name): bool => strlen($name) > 1);
+		$names = array_unique($names);
+		$secret = 'm4815162342q';
+		$cases = [];
+		foreach($names as $name)
+		{
+			foreach(self::secretShapes($name, $secret) as $uri)
+			{
+				$cases[] = [$uri, $secret];
+			}
+		}
+		foreach(self::TOKENS as $token)
+		{
+			foreach(['/x/' . $token . '/y', '/x/' . $token, '/x/' . $token . '?a=1', '/x/' . $token . '#top'] as $uri)
+			{
+				$cases[] = [$uri, $token];
+			}
+		}
+		$taken = 0;
+		$kept = [];
+		foreach($cases as [$uri, $hidden])
+		{
+			$report = $logger->removeFromUrl($uri);
+			if(str_contains($report, $hidden))
+			{
+				continue;
+			}
+			$taken++;
+			if(str_contains(Hold::reduced($uri), $hidden))
+			{
+				$kept[] = $uri;
+			}
+		}
+		
+		return $kept === []
+			&& $taken > 500
+			&& in_array('token', $names, true)
+			&& in_array('api_key', $names, true);
+	}
+	
+	/**
+	 * Where a URL carries a secret under a name: as a parameter, behind a
+	 * `#`, a second `?` or an `&` in the path, with a line end or an escape
+	 * in the name, in a URL, a path or a pair inside a value or a name, as
+	 * a path's segment, also behind a `#` or an `&`
+	 *
+	 * @return list<string>
+	 */
+	protected static function secretShapes(
+		string $name,
+		string $secret,
+	): array
+	{
+		$escaped = '%' . dechex(ord($name[0])) . substr($name, 1);
+		
+		return [
+			'/?' . $name . '=' . $secret,
+			'/?a=1&' . $name . '=' . $secret . '&b=2',
+			'/x#' . $name . '=' . $secret,
+			'/?a#' . $name . '=' . $secret,
+			'/?a?' . $name . '=' . $secret,
+			'/x&' . $name . '=' . $secret . '/z?b=2',
+			'/?' . $name . '%0A=' . $secret,
+			'/?' . $escaped . '=' . $secret,
+			'/?next=' . rawurlencode('https://x.example/?' . $name . '=' . $secret),
+			'/?next=' . rawurlencode('/x/' . $name . '/' . $secret),
+			'/x/' . $name . '/' . $secret . '/y',
+			'/x#a/' . $name . '/' . $secret . '/y',
+			'/x&a/' . $name . '/' . $secret . '/y',
+			'/?' . rawurlencode($name . '=' . $secret) . '=1',
+			'/?a=1&' . $name . '=' . $secret . '#x&b=2',
+			'/x?next=' . rawurlencode($name . '=' . $secret),
+		];
 	}
 }
