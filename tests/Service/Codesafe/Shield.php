@@ -12,6 +12,7 @@ use Ovos\Codesafe\Shield\Platform;
 use Ovos\Codesafe\Shield\Ruleset;
 use Ovos\Codesafe\Shield\Verdict;
 use Ovos\Codesafe\Shield\Wordpress;
+use Ovos\Container;
 use Ovos\Plugins\Codesafe\Shield as Plugin;
 use Ovos\Response;
 use Ovos\Response\Html;
@@ -20,6 +21,7 @@ use Ovos\Service\Logger;
 use Ovos\Test;
 use Ovos\Test\Internal;
 use ReflectionProperty;
+use RuntimeException;
 use Throwable;
 
 use function Ovos\container;
@@ -1081,8 +1083,11 @@ class Shield extends Test
 	/**
 	 * RULE: the controller plugin builds its Shield with the patterns the
 	 * app's Logger service holds beyond the defaults, read at each call.
+	 * Without a Logger service nothing is handed over; one that is
+	 * registered and cannot be built throws, so the kernel asks nothing.
 	 * Falsify: build the Shield without them — the plugin's questions are
-	 * reduced by the kernel's rule alone.
+	 * reduced by the kernel's rule alone; answer nothing for a Logger that
+	 * fails — the question leaves without the app's patterns.
 	 */
 	public function thePluginHandsTheLoggersPatternsToTheShield(): bool
 	{
@@ -1091,6 +1096,28 @@ class Shield extends Test
 		};
 		$service = (fn(): Subject => $this->service())->call($plugin);
 		$own = (new ReflectionProperty(Subject::class, 'own'))->getValue($service);
+		$broken = (new Container)->registerCallable(Logger::SYMBOL, static fn() => throw new RuntimeException('down'));
+		$handed = [];
+		foreach(['none' => new Container, 'broken' => $broken] as $what => $container)
+		{
+			$other = new class extends Plugin
+			{
+			};
+			(new ReflectionProperty(Plugin::class, 'container'))->setValue($other, $container);
+			$patterns = (fn(): callable => $this->patterns())->call($other);
+			try
+			{
+				$handed[$what] = $patterns();
+			}
+			catch(Throwable $thrown)
+			{
+				$handed[$what] = $thrown->getMessage();
+			}
+		}
+		if($handed !== ['none' => [], 'broken' => 'down'])
+		{
+			return false;
+		}
 		try
 		{
 			$logger = container()->get(Logger::SYMBOL);

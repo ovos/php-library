@@ -360,14 +360,12 @@ class Shield extends Plugin
 		
 		return static function() use ($container): array
 		{
-			try
-			{
-				$logger = $container->get(Logger::SYMBOL);
-			}
-			catch(Throwable)
+			if($container->isRegistered(Logger::SYMBOL) === false)
 			{
 				return [];
 			}
+			// a Logger that cannot be built throws here: the kernel then asks nothing
+			$logger = $container->get(Logger::SYMBOL);
 			
 			return $logger instanceof Logger ? $logger->added() : [];
 		};
