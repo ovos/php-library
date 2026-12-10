@@ -1968,6 +1968,13 @@ and CLI arguments. Secrets always go; identities follow a policy.
 | `looksSecret()`: a JWT, a uuid, a long hex run, a long mixed-case run with digits | URL path segments; slugs and content-hashed assets (`app.<hash>.js`) stay | — |
 | Identities: e-mail addresses (by value, domain kept) and username fields | arrays, text, URLs, CLI arguments, when the policy masks | `addUsernames()` |
 
+What an application adds with `addRemove()` and `addQueryNames()` also reduces the question the
+codesafe Shield puts about a held request (`Logger::added()`, handed to the kernel by
+`Plugins\Codesafe\Shield`): under a parameter such a pattern or name matches, the value is not sent,
+in the URI and as a marked value. Add them before the Shield's plugin runs. A pattern PCRE refuses, or
+one that runs past 100,000 backtracks, leaves that question unasked and the request runs.
+`addUsernames()` is not handed over.
+
 `logger.identities` sets the policy of the log file:
 
 ```yaml

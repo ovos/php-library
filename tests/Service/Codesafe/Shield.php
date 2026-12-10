@@ -20,7 +20,9 @@ use Ovos\Service\Logger;
 use Ovos\Test;
 use Ovos\Test\Internal;
 use ReflectionProperty;
+use Throwable;
 
+use function Ovos\container;
 use function apcu_enabled;
 use function array_fill;
 use function array_filter;
@@ -33,6 +35,7 @@ use function function_exists;
 use function implode;
 use function in_array;
 use function is_file;
+use function json_decode;
 use function ksort;
 use function ord;
 use function preg_match;
@@ -992,6 +995,116 @@ class Shield extends Test
 			&& $taken > 500
 			&& in_array('token', $names, true)
 			&& in_array('api_key', $names, true);
+	}
+	
+	/**
+	 * RULE: what the app added to its Logger reduces the question as it
+	 * reduces a report: the Shield hands the kernel the Logger's added
+	 * patterns, read when a question is written, so under a name the app
+	 * added the value goes from the question's URI wherever the Logger
+	 * takes it out of a report's URL, and a mark under such a name carries
+	 * no value. Falsify: build the kernel without them — an app's own token
+	 * parameter leaves the site in the question; read them when the Shield
+	 * is built — a pattern added by a later service is not applied.
+	 */
+	public function theAppsOwnPatternsReduceTheQuestion(): bool
+	{
+		if(function_exists('apcu_enabled') === false || apcu_enabled() === false)
+		{
+			return true;
+		}
+		$logger = new Logger;
+		$questions = [];
+		$ask = static function(string $url, array $headers, string $body) use (&$questions): array
+		{
+			$questions[] = (array)json_decode($body, true);
+			
+			return ['status' => 0, 'body' => ''];
+		};
+		$subject = new Subject(
+			$this->config(['detect' => true, 'enforce' => true]),
+			'install-own-' . uniqid(),
+			static fn(): array => ['status' => 304, 'headers' => [], 'body' => ''],
+			static fn(): bool => true,
+			$ask,
+			static fn(): array => $logger->added(),
+		);
+		$this->paths[] = $subject->file();
+		// added after the Shield and its kernel are built
+		$kernel = $subject->kernel();
+		$logger->addRemove(['~^shop_~i'])->addQueryNames(['ref']);
+		$secret = 'm4815162342q';
+		$uri = '/x.php?shop_id=' . $secret . '&ref=' . $secret . '&page=2';
+		$facts = new Facts(
+			'POST',
+			$uri,
+			'ua',
+			'203.0.113.7',
+			authed: false,
+			form: ['id' => "1' OR 1=1", 'shop_ref' => $secret . "' OR 1=1"],
+			headers: ['host' => 'site.test'],
+			callerKnown: true,
+		);
+		$facts->limitWith(['hold' => true] + Ruleset::LIMITS);
+		$armed = $kernel->arm($facts, $subject->consent(), Verdict::pass('none'), 100.0);
+		$kernel->hold($armed, $facts, $subject->consent());
+		$question = $questions[0] ?? [];
+		// the same names over the places a URL carries a secret: nothing the Logger takes out stays
+		$own = Hold::own($logger->added());
+		$taken = 0;
+		$kept = [];
+		foreach(['shop_id', 'SHOP_token2', 'ref'] as $name)
+		{
+			foreach(self::secretShapes($name, $secret) as $shaped)
+			{
+				if(str_contains($logger->removeFromUrl($shaped), $secret))
+				{
+					continue;
+				}
+				$taken++;
+				if(str_contains(Hold::reduced($shaped, $own), $secret))
+				{
+					$kept[] = $shaped;
+				}
+			}
+		}
+		
+		return ($question['uri'] ?? null) === '/x.php?shop_id=[redacted]&ref=[redacted]&page=2'
+			&& ($question['armed']['marks'] ?? null) === [
+				['param' => 'form:id', 'kinds' => ['sql'], 'value' => "1' OR 1=1"],
+				['param' => 'form:shop_ref', 'kinds' => ['sql']],
+			]
+			&& $kept === []
+			&& $taken >= 12;
+	}
+	
+	/**
+	 * RULE: the controller plugin builds its Shield with the patterns the
+	 * app's Logger service holds beyond the defaults, read at each call.
+	 * Falsify: build the Shield without them — the plugin's questions are
+	 * reduced by the kernel's rule alone.
+	 */
+	public function thePluginHandsTheLoggersPatternsToTheShield(): bool
+	{
+		$plugin = new class extends Plugin
+		{
+		};
+		$service = (fn(): Subject => $this->service())->call($plugin);
+		$own = (new ReflectionProperty(Subject::class, 'own'))->getValue($service);
+		try
+		{
+			$logger = container()->get(Logger::SYMBOL);
+		}
+		catch(Throwable)
+		{
+			// an application without a Logger service scrubs with the defaults: nothing is handed over
+			return $own !== null && $own() === [];
+		}
+		$before = $own();
+		$logger->addRemove(['~^codesafe_test_own_~']);
+		
+		return in_array('~^codesafe_test_own_~', $before['names'], true) === false
+			&& in_array('~^codesafe_test_own_~', $own()['names'], true);
 	}
 	
 	/**

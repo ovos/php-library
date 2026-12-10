@@ -12,6 +12,7 @@ use Ovos\Response;
 use Ovos\Response\Html;
 use Ovos\Service\Codesafe\Sender;
 use Ovos\Service\Codesafe\Shield as Service;
+use Ovos\Service\Logger;
 use Override;
 use Throwable;
 
@@ -78,12 +79,7 @@ class Shield extends Plugin
 		}
 		try
 		{
-			$shield = new Service(
-				Sender::configOf($this->app->getConfig()),
-				Sender::cachePrefix($this->app),
-				null,
-				$this->reporter(),
-			);
+			$shield = $this->service();
 			if($shield->isEnabled() === false)
 			{
 				return;
@@ -322,6 +318,18 @@ class Shield extends Plugin
 		return null;
 	}
 	
+	/** the Shield for this request: it reports through the Sender and reduces a question by the Logger's patterns */
+	protected function service(): Service
+	{
+		return new Service(
+			Sender::configOf($this->app->getConfig()),
+			Sender::cachePrefix($this->app),
+			null,
+			$this->reporter(),
+			own: $this->patterns(),
+		);
+	}
+	
 	/** where a match goes: the codesafe Sender's security channel, when the app runs one */
 	protected function reporter(): ?callable
 	{
@@ -339,5 +347,29 @@ class Shield extends Plugin
 		}
 		
 		return null;
+	}
+	
+	/**
+	 * What the app added to its Logger's patterns, read when a held request's question is written: the question
+	 * is reduced by them as the Sender's reports are. Nothing where the app runs no Logger service, as the Sender
+	 * then scrubs with the defaults alone
+	 */
+	protected function patterns(): callable
+	{
+		$container = $this->container;
+		
+		return static function() use ($container): array
+		{
+			try
+			{
+				$logger = $container->get(Logger::SYMBOL);
+			}
+			catch(Throwable)
+			{
+				return [];
+			}
+			
+			return $logger instanceof Logger ? $logger->added() : [];
+		};
 	}
 }

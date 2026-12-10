@@ -147,6 +147,9 @@ class Shield
 	/** the transport of a held request's question (hold()); null leaves it to the kernel */
 	protected ?Closure $ask;
 	
+	/** the patterns the app added to its Logger, read when a question is written; null for none */
+	protected ?Closure $own;
+	
 	/** the request being served, where the kernel armed it (arm()); null for none */
 	protected static ?Armed $armed = null;
 	
@@ -155,6 +158,9 @@ class Shield
 	 * @param ?string $prefix the install's cache prefix (Sender::cachePrefix)
 	 * @param ?callable $http a transport for tests; null = the framework's stream client (transport())
 	 * @param ?callable $report where a match goes — the Sender's reportRefusal; null = counted, not reported
+	 * @param ?callable $ask a transport of a held request's question for tests; null leaves it to the kernel
+	 * @param ?callable(): array $own what the app added to its Logger (Logger::added()), which a held request's
+	 *     question is reduced by as a report is; null = nothing
 	 */
 	public function __construct(
 		protected ?ArrayObject $config,
@@ -162,10 +168,12 @@ class Shield
 		?callable $http = null,
 		?callable $report = null,
 		?callable $ask = null,
+		?callable $own = null,
 	)
 	{
 		$this->http = $http === null ? null : Closure::fromCallable($http);
 		$this->ask = $ask === null ? null : Closure::fromCallable($ask);
+		$this->own = $own === null ? null : Closure::fromCallable($own);
 		$this->report = $report === null ? null : Closure::fromCallable($report);
 	}
 	
@@ -297,6 +305,7 @@ class Shield
 			platforms: $this->platforms(),
 			callerTold: $this->callerTold(),
 			ask: $this->ask,
+			own: $this->own,
 		);
 	}
 	
