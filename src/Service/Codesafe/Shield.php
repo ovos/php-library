@@ -584,8 +584,9 @@ class Shield
 	/**
 	 * The decoy's path to hand the caller of $facts in the response header
 	 * Kernel::HEADER_BAIT, at the answer's $status (Kernel::bait()): a path
-	 * the app does not serve, which codesafe watches for. null where none is
-	 * handed, and while the shield is not enabled
+	 * the app does not serve, which codesafe watches for — the caller's own,
+	 * or on a GET's or a HEAD's error the one every reader gets. null where
+	 * none is handed, and while the shield is not enabled
 	 */
 	public function bait(
 		Facts $facts,

@@ -40,8 +40,9 @@ use function stripos;
  * it runs (authed()): after the plugin that sets the app's user; what that
  * user may do only where the app answers can(), and whether a browser
  * session proved them only where it answers session(). On the way out an
- * answer no page cache keeps carries codesafe's decoy path in a header
- * (baited()), for a caller the app says is not signed in. A request of
+ * answer carries codesafe's decoy path in a header (baited()) for a caller
+ * the app says is not signed in: the caller's own where no cache keeps
+ * the answer, the one every reader gets on a GET's error. A request of
  * such a caller that carries an attack's marks is armed, and what the app
  * then did with it is reported once (witnessed()).
  * Inert on the CLI and whenever the Service says it is not enabled; fails

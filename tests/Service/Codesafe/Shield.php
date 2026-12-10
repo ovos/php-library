@@ -626,8 +626,9 @@ class Shield extends Test
 	
 	/**
 	 * RULE: on the way out the plugin puts the decoy's path into
-	 * X-Debug-Link for a caller the app says is not signed in, on an answer
-	 * no page cache keeps: a POST's, and a GET's from status 400 on. A GET
+	 * X-Debug-Link for a caller the app says is not signed in: the caller's
+	 * own path on a POST's answer, the path every reader gets on a GET's
+	 * from status 400 on, which a cache may keep. A GET
 	 * answered 200, a redirect, a caller who is signed in by the time the
 	 * action ended, an app that cannot say who is signed in, a request the
 	 * shield refused and one it never judged get none, and the response is
@@ -728,7 +729,7 @@ class Shield extends Test
 			&& $kept
 			&& $hooked === $posted
 			&& $none['signed in'][3] === ''
-			&& preg_match($path, $missing) === 1
+			&& $missing === Kernel::decoyPath('test-key')
 			&& $none['refused'][1] === 403
 			&& $none['a page'][1] === 0;
 	}
