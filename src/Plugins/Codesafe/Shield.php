@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Ovos\Plugins\Codesafe;
 
 use Ovos\Codesafe\Shield\Facts;
+use Ovos\Codesafe\Shield\Verdict;
 use Ovos\Controller\Plugin;
 use Ovos\Response\Html;
 use Ovos\Service\Codesafe\Sender;
@@ -31,7 +32,8 @@ use function max;
  * are on unless set to no (see the Service). Who is signed in is read when
  * it runs (authed()): after the plugin that sets the app's user; what that
  * user may do only where the app answers can(), and whether a browser
- * session proved them only where it answers session().
+ * session proved them only where it answers session(). A door the app
+ * answers observes() for is judged and counted, never refused.
  * Inert on the CLI and whenever the Service says it is not enabled; fails
  * open on anything thrown — the shield may never be why a page does not
  * load.
@@ -59,20 +61,33 @@ class Shield extends Plugin
 				null,
 				$this->reporter(),
 			);
-			if($shield->isEnabled() === false)
-			{
-				return;
-			}
-			$verdict = $shield->judge($this->facts($shield));
-			if($verdict->isBlock() && $verdict->rule !== null)
-			{
-				$this->app->setResponse(self::response((int)$verdict->rule['id'], $verdict->status(), $verdict->retryAfter));
-				$this->getController()->setDispatched(true);
-			}
+			$this->handle($shield);
 		}
 		catch(Throwable)
 		{
 			// fail open: served as if the shield were not there
+		}
+	}
+	
+	/**
+	 * The request judged (verdict()), and a block made the app's response:
+	 * the refusal is set and the controller marked dispatched, so its action
+	 * never runs. Nothing while the service is not enabled
+	 */
+	protected function handle(
+		Service $shield,
+	): void
+	{
+		if($shield->isEnabled() === false)
+		{
+			return;
+		}
+		$verdict = $this->verdict($shield);
+		if($verdict->isBlock() && $verdict->rule !== null)
+		{
+			$refusal = self::response((int)$verdict->rule['id'], $verdict->status(), $verdict->retryAfter);
+			$this->app->setResponse($refusal);
+			$this->getController()->setDispatched(true);
 		}
 	}
 	
@@ -97,6 +112,26 @@ class Shield extends Plugin
 		}
 		
 		return $response;
+	}
+	
+	/** the request judged as facts() reads it, refused only where observes() does not hold it back */
+	protected function verdict(
+		Service $shield,
+	): Verdict
+	{
+		return $shield->judge($this->facts($shield), $this->observes());
+	}
+	
+	/**
+	 * Whether this request is judged and counted but never refused, whatever
+	 * a rule's mode: false here. An app overrides it in its own
+	 * Plugins\Codesafe\Shield for a door whose callers can neither sign in
+	 * nor try again (another server's post or pull, a webhook): a refusal
+	 * there loses what that caller sent and nobody sees the 403
+	 */
+	protected function observes(): bool
+	{
+		return false;
 	}
 	
 	/**

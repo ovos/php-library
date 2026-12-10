@@ -459,9 +459,15 @@ class Shield
 		return [];
 	}
 	
-	/** judge, count, report — `pass` with the word `off` when the shield is not enabled */
+	/**
+	 * judge, count, report — `pass` with the word `off` when the shield is not
+	 * enabled. With $observe the request is judged as if enforce were off,
+	 * this call alone: a match is counted and reported, nothing is refused,
+	 * and the config, which the hello reads, stays as it is
+	 */
 	public function judge(
 		Facts $facts,
+		bool $observe = false,
 	): Verdict
 	{
 		if($this->isEnabled() === false)
@@ -469,7 +475,14 @@ class Shield
 			return Verdict::pass('off');
 		}
 		
-		return $this->kernel()->handle($facts, $this->consent());
+		$consent = $this->consent();
+		if($observe)
+		{
+			// every refusal in the kernel asks Consent::blocks(); detect alone keeps the judging and the counts
+			$consent = new Consent($consent->detect, false, $consent->kill);
+		}
+		
+		return $this->kernel()->handle($facts, $consent);
 	}
 	
 	/**

@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Tests\Service\Codesafe;
 
+use Ovos\Application;
 use Ovos\ArrayObject;
 use Ovos\Client;
 use Ovos\Codesafe\Shield\Facts;
@@ -11,10 +12,13 @@ use Ovos\Codesafe\Shield\Platform;
 use Ovos\Codesafe\Shield\Ruleset;
 use Ovos\Codesafe\Shield\Verdict;
 use Ovos\Codesafe\Shield\Wordpress;
+use Ovos\Controller;
 use Ovos\Plugins\Codesafe\Shield as Plugin;
 use Ovos\Service\Codesafe\Shield as Subject;
 use Ovos\Test;
 use Ovos\Test\Internal;
+use ReflectionClass;
+use ReflectionProperty;
 
 use function apcu_enabled;
 use function array_fill;
@@ -23,6 +27,7 @@ use function class_exists;
 use function count;
 use function function_exists;
 use function in_array;
+use function intdiv;
 use function is_file;
 use function ksort;
 use function str_contains;
@@ -349,6 +354,100 @@ class Shield extends Test
 			&& $response->getHttpCode() === 403
 			&& ($response->getHeaders()[Plugin::HEADER_RULE]['value'] ?? null) === '2'
 			&& Subject::isAuthed(null) === null;
+	}
+	
+	/**
+	 * RULE: judge() with observe judges an enforcing install's request as if
+	 * enforce were off, for that call alone: a PROVEN rule's match and a
+	 * listed address are observed, the match reported as shield_observe and
+	 * counted `observe`, while the same requests without it are refused and
+	 * counted `block`; the config still says enforce, so the hello does not
+	 * change. The plugin's handle(), the step preDispatch() takes, judges
+	 * with its observes(): a door an app answers true for runs its action,
+	 * any other gets the 403. Falsify: drop $observe in judge(), observes()
+	 * in verdict(), or verdict() in handle() — a door the app keeps open
+	 * answers 403.
+	 */
+	public function anObservedRequestIsJudgedAndCountedButNeverRefused(): bool
+	{
+		$this->reports = [];
+		$payload = ['contract' => Ruleset::CONTRACT, 'dialect' => Ruleset::DIALECT, 'project' => 'p',
+			'rules' => [$this->rule(2, 'ua', 'prefix', 'python-requests', Ruleset::MODE_PROVEN)],
+			'threats' => ['mode' => Ruleset::MODE_BLOCK, 'pass' => [], 'addresses' => ['198.51.100.7']]];
+		$subject = $this->subject(['detect' => true, 'enforce' => true], 'install-observes-' . uniqid());
+		$seal = Kernel::sealKey('test-key');
+		$record = Ruleset::fromPayload($payload, time())->toRecord($seal);
+		$subject->kernel()
+			->store()
+			->write($record);
+		$bot = [
+			'REQUEST_METHOD' => 'GET',
+			'REQUEST_URI' => '/',
+			'HTTP_USER_AGENT' => 'python-requests/2.31',
+			'REMOTE_ADDR' => '203.0.113.9',
+		];
+		$listed = ['REMOTE_ADDR' => '198.51.100.7', 'HTTP_USER_AGENT' => 'Mozilla/5.0'] + $bot;
+		$minute = intdiv(time(), 60);
+		
+		$refused = $subject->judge(Facts::fromServer($bot));
+		$observed = $subject->judge(Facts::fromServer($bot), true);
+		$threat = $subject->judge(Facts::fromServer($listed));
+		$threatObserved = $subject->judge(Facts::fromServer($listed), true);
+		$reported = array_map(static fn(array $report): array => [$report[0], $report[2]['rule']], $this->reports);
+		// the minute may turn between the judging and here: both minutes' counters, rule 2's alone
+		$hits = $subject->hits($minute) + $subject->hits($minute + 1);
+		$counted = [$hits['sb:2'] ?? 0, $hits['so:2'] ?? 0];
+		
+		// the plugin as an app builds it, its observes() answered by the test
+		$plugin = new class extends Plugin
+		{
+			public bool $door = false;
+			
+			protected function observes(): bool
+			{
+				return $this->door;
+			}
+		};
+		// handle() sets a refusal as the app's response: the runner's own is put back afterwards
+		$response = new ReflectionProperty(Application::class, 'response');
+		$app = (fn(): Application => $this->app)->call($plugin);
+		$kept = $response->getValue($app);
+		// the plugin's step of preDispatch() on one request to a controller of its own: whether the action was kept
+		// from running, and the status of the app's response then
+		$handled = function(bool $door) use ($plugin, $subject, $app): array
+		{
+			$controller = (new ReflectionClass(Controller::class))->newInstanceWithoutConstructor();
+			$plugin->door = $door;
+			$plugin->setController($controller);
+			(fn() => $this->handle($subject))->call($plugin);
+			
+			return $controller->isDispatched() ? [true, $app->getResponse()->getHttpCode()] : [false, null];
+		};
+		$saved = [$_SERVER, $_GET, $_POST];
+		$_SERVER = $bot + $_SERVER;
+		$_GET = [];
+		$_POST = [];
+		try
+		{
+			$atDoor = $handled(true);
+			$elsewhere = $handled(false);
+		}
+		finally
+		{
+			[$_SERVER, $_GET, $_POST] = $saved;
+			$response->setValue($app, $kept);
+		}
+		$apcu = function_exists('apcu_enabled') && apcu_enabled();
+		
+		return $refused->isBlock() && (int)$refused->rule['id'] === 2
+			&& $observed->outcome === Verdict::OBSERVE && (int)$observed->rule['id'] === 2
+			&& $threat->isBlock() && (int)$threat->rule['id'] === Ruleset::THREAT_RULE
+			&& $threatObserved->outcome === Verdict::OBSERVE
+			&& $reported === [[Verdict::KIND_BLOCK, 2], [Verdict::KIND_OBSERVE, 2]]
+			// the counters live in APCu alone
+			&& ($apcu === false || $counted === [1, 1])
+			&& $subject->consent()->enforce === true
+			&& $atDoor === [false, null] && $elsewhere === [true, 403];
 	}
 	
 	/**
