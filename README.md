@@ -1972,7 +1972,7 @@ What an application adds with `addRemove()` and `addQueryNames()` also reduces t
 codesafe Shield puts about a held request (`Logger::added()`, handed to the kernel by
 `Plugins\Codesafe\Shield`): under a parameter such a pattern or name matches, the value is not sent,
 in the URI and as a marked value. Add them before the Shield's plugin runs. A pattern PCRE refuses, or
-one that runs past 100,000 backtracks, leaves that question unasked and the request runs.
+patterns that together run past 50 ms on a request, leave that question unasked and the request runs.
 `addUsernames()` is not handed over.
 
 `logger.identities` sets the policy of the log file:
