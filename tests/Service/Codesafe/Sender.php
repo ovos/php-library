@@ -725,6 +725,46 @@ class Sender extends Test
 	}
 	
 	/**
+	 * The mask itself, given a value that is one e-mail address, keeps the @
+	 * and the whole domain: only the local part is starred, so the mask shows
+	 * where the name ends and a TLD is never masked. A long local part is cut
+	 * and the length stated is its own; a second pass changes nothing.
+	 */
+	public function theMaskKeepsTheDomainOfAnAddress(): bool
+	{
+		$cut = str_repeat('x***', Logger::MASK_MAX / Logger::MASK_GROUP) . '[30]@schule.example.at';
+		
+		return Logger::maskName('john.doe@example.com') === 'j***.***@example.com'
+			&& Logger::maskName('j***.***@example.com') === 'j***.***@example.com'
+			&& Logger::maskName(str_repeat('x', 30) . '@schule.example.at') === $cut
+			&& Logger::maskName($cut) === $cut
+			&& Logger::maskName('a@b.at') === 'a@b.at'
+			// a star in front of an address does not pass for a mask
+			&& Logger::maskName('*john.doe@example.com') === '****n***e@example.com'
+			&& Logger::maskName('****n***e@example.com') === '****n***e@example.com'
+			// an address inside a longer value is no address of its own
+			&& Logger::maskName('to bob@example.com') === 't***o***x***l***o*';
+	}
+	
+	/**
+	 * A login name for a message: an e-mail address goes as typed, for
+	 * Codesafe to mask with its domain kept and to store the original; any
+	 * other name is masked before it leaves. maskName() is the same function
+	 * under the name call sites already use.
+	 */
+	public function aLoginThatIsAnAddressTravelsAsTyped(): bool
+	{
+		return CodesafeSender::proseName('john.doe@example.com') === 'john.doe@example.com'
+			&& CodesafeSender::maskName('john.doe@example.com') === 'john.doe@example.com'
+			&& CodesafeSender::proseName('marcin') === 'm***i*'
+			&& CodesafeSender::proseName('') === ''
+			// not an address and nothing else: masked, the domain kept where it ends in one
+			&& CodesafeSender::proseName('*john.doe@example.com') === '****n***e@example.com'
+			&& CodesafeSender::proseName('to bob@example.com') === 't***o***x***l***o*'
+			&& CodesafeSender::proseName("john.doe@example.com\n") !== "john.doe@example.com\n";
+	}
+	
+	/**
 	 * Masking twice is a no-op, and by construction rather than by a guard: the
 	 * revealed positions of a mask hold the same characters again, and every
 	 * other position is a star already. Scrubbing twice is normal — the console

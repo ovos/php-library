@@ -1980,8 +1980,10 @@ logger:
 itself: secrets are dropped as always, e-mail addresses stay raw, and so do the username
 fields matching `$usernames` (every one when null); any other username field stays masked.
 The Codesafe Sender sends its reports through `keepingIdentities(Sender::USERNAMES)`, the
-username fields Codesafe masks and keeps encrypted on arrival. `Logger::maskName()` and
-`Sender::maskName()` give the username mask for a message.
+username fields Codesafe masks and keeps encrypted on arrival. `Logger::maskName()` gives
+the username mask. `Sender::proseName()` (also as `Sender::maskName()`) prepares a login name
+for a message: an e-mail address stays as typed, for Codesafe to mask with its domain kept,
+and any other name is masked.
 
 ### Accessing Services
 

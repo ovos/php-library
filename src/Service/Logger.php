@@ -88,6 +88,13 @@ class Logger extends Service implements Writer
 	/** An address already masked: a star or a cut length before the @, which no real local part holds. */
 	protected const string MASKED_EMAIL_PATTERN = '~[*\]][a-z0-9._%+\-]*@[a-z0-9.\-]+\.[a-z]{2,}~i';
 	
+	/**
+	 * A value that is one address and nothing else: maskName() keeps its @ and
+	 * its domain. The local part is anything without an @ or a space, so a mask
+	 * matches too and is masked onto itself.
+	 */
+	protected const string WHOLE_EMAIL_PATTERN = '~^([^@\s]+)@([a-z0-9.\-]+\.[a-z]{2,})$~iD';
+	
 	/** A path segment long enough for looksSecret() to judge. */
 	protected const string PATH_CANDIDATE = '~(/)([A-Za-z0-9_.-]{20,})(?=[/?#]|$)~';
 	
@@ -663,7 +670,9 @@ class Logger extends Service implements Writer
 	/**
 	 * Keeps every MASK_GROUP-th character and stars the rest (bob -> b**,
 	 * marcin -> m***i*); past MASK_MAX characters the length is stated
-	 * instead. Masking a mask changes nothing.
+	 * instead. A value that is one e-mail address keeps its @ and its whole
+	 * domain, only the local part is starred (john.doe@example.com ->
+	 * j***.***@example.com). Masking a mask changes nothing.
 	 */
 	public static function maskName(
 		string $value,
@@ -673,6 +682,12 @@ class Logger extends Service implements Writer
 			|| preg_match(self::MASKED_CUT_PATTERN, $value) === 1)
 		{
 			return $value;
+		}
+		
+		// an address: only its local part names the person
+		if(preg_match(self::WHOLE_EMAIL_PATTERN, $value, $address) === 1)
+		{
+			return self::maskName($address[1]) . '@' . $address[2];
 		}
 		
 		$length = mb_strlen($value);

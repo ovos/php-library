@@ -668,15 +668,34 @@ class Sender extends Service
 		return $this;
 	}
 	
+	/** A value that is one e-mail address and nothing else, as Codesafe finds one in a text. */
+	protected const string PROSE_EMAIL_PATTERN = '~^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$~iD';
+	
 	/**
-	 * A username masked for a reportRefusal() message (bob -> b**, marcin ->
-	 * m***i*), the mask Logger::maskName() applies everywhere.
+	 * A login name for a reportRefusal() message ("login failed for …"). An
+	 * e-mail address is returned as typed: Codesafe finds an address anywhere
+	 * in a text, masks its local part, keeps the domain and stores the
+	 * original encrypted. Anything else is masked here (bob -> b**, marcin ->
+	 * m***i*), because Codesafe cannot tell that a bare name in a sentence is
+	 * one. The account itself belongs in the context, as userId.
+	 */
+	public static function proseName(
+		string $name,
+	): string
+	{
+		return preg_match(self::PROSE_EMAIL_PATTERN, $name) === 1
+			? $name
+			: Logger::maskName($name);
+	}
+	
+	/**
+	 * The same as proseName(), under the name call sites already use.
 	 */
 	public static function maskName(
 		string $value,
 	): string
 	{
-		return Logger::maskName($value);
+		return self::proseName($value);
 	}
 	
 	/**
