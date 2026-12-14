@@ -368,10 +368,13 @@ class Shield
 	 * kernel's headers and user agent, the timeout on the connection and the
 	 * read alike, no redirect (the door answers where it is asked), the body
 	 * capped, best-effort: a failure of any kind is `status 0`, which the
-	 * kernel reads as `failed` and keeps the rules it has. Never throws
+	 * kernel reads as `failed` and keeps the rules it has. `address` is where
+	 * the stream connected, codesafe's own address as no proxy is set here:
+	 * a held request's question goes there (Kernel::learn()), so no name is
+	 * resolved for it. Never throws
 	 *
 	 * @param list<string> $headers `Name: value` lines
-	 * @return array{status: int, headers: array<string, string>, body: string}
+	 * @return array{status: int, headers: array<string, string>, body: string, address?: string}
 	 */
 	public function transport(
 		string $url,
@@ -400,7 +403,14 @@ class Shield
 				return ['status' => 0, 'headers' => [], 'body' => ''];
 			}
 			
-			return ['status' => $status, 'headers' => self::headersOf($request->getResponseMetaData()), 'body' => (string)$request->getResponse()];
+			$answer = [
+				'status' => $status,
+				'headers' => self::headersOf($request->getResponseMetaData()),
+				'body' => (string)$request->getResponse(),
+			];
+			$address = $request->getPeerAddress();
+			
+			return $address === null ? $answer : $answer + ['address' => $address];
 		}
 		catch(Throwable)
 		{

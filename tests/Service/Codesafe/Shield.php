@@ -33,6 +33,8 @@ use function array_unique;
 use function class_exists;
 use function count;
 use function dechex;
+use function fclose;
+use function fgets;
 use function function_exists;
 use function implode;
 use function in_array;
@@ -42,6 +44,8 @@ use function ksort;
 use function ord;
 use function preg_match;
 use function preg_match_all;
+use function proc_close;
+use function proc_open;
 use function rawurlencode;
 use function rtrim;
 use function str_contains;
@@ -53,6 +57,8 @@ use function sys_get_temp_dir;
 use function time;
 use function uniqid;
 use function unlink;
+
+use const PHP_BINARY;
 
 // the vendored kernel: guarded like every require of it, so a suite that
 // already holds a copy (the console's own) does not declare it twice
@@ -171,6 +177,48 @@ class Shield extends Test
 			&& Subject::headersOf(null) === []
 			// the pull through the default transport on an unreachable console: failed, nothing thrown, the rules kept
 			&& $subject->pull() === Kernel::PULL_FAILED;
+	}
+	
+	/**
+	 * RULE: the default transport says where it connected: the address of
+	 * the stream's own connection, which the kernel keeps for a held
+	 * request's question, so no name is resolved for it. A request that
+	 * reached nothing says none. Falsify: say no address — with the hold on
+	 * an app on the framework's transport never asks codesafe.
+	 */
+	public function theDefaultTransportSaysWhereItConnected(): bool
+	{
+		$subject = new Subject($this->config(['detect' => true]), 'install-a');
+		$this->paths[] = $subject->file();
+		// a server in a process of its own: it prints its port and answers one request
+		$code = '$server = stream_socket_server("tcp://127.0.0.1:0");'
+			. ' echo substr(strrchr(stream_socket_get_name($server, false), ":"), 1), "\n";'
+			. ' $peer = stream_socket_accept($server, 20); $head = "";'
+			. ' while(str_contains($head, "\r\n\r\n") === false) { $piece = fread($peer, 2048); if($piece === "" || $piece === false) { break; } $head.= $piece; }'
+			. ' fwrite($peer, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"); fclose($peer);';
+		$server = proc_open([PHP_BINARY, '-r', $code], [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes);
+		if($server === false)
+		{
+			return false;
+		}
+		try
+		{
+			$port = (int)fgets($pipes[1]);
+			$reached = $subject->transport('http://127.0.0.1:' . $port . '/api/v1/shield', ['X-Console-Key: k'], 5000);
+			// the server answered its one request: the next reaches nothing
+			$after = $subject->transport('http://127.0.0.1:' . $port . '/api/v1/shield', ['X-Console-Key: k'], 1000);
+		}
+		finally
+		{
+			foreach($pipes as $pipe)
+			{
+				fclose($pipe);
+			}
+			proc_close($server);
+		}
+		
+		return $reached === ['status' => 200, 'headers' => ['content-length' => '2', 'connection' => 'close'], 'body' => 'ok', 'address' => '127.0.0.1']
+			&& $after === ['status' => 0, 'headers' => [], 'body' => ''];
 	}
 	
 	/**
