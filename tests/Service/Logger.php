@@ -7,7 +7,10 @@ use Ovos\ArrayObject;
 use Ovos\Service\Logger as Subject;
 use Ovos\Test;
 
+use function array_slice;
+use function count;
 use function in_array;
+use function preg_match;
 use function str_contains;
 
 class Logger extends Test
@@ -208,6 +211,33 @@ class Logger extends Test
 		
 		return $out['custom_field'] === '[redacted]'
 			&& $out['password'] === '[redacted]';
+	}
+	
+	/**
+	 * RULE: added() names what the application added to the defaults and
+	 * nothing of the defaults: a pattern of addRemove() as it is, a name
+	 * of addQueryNames() as a pattern for that whole name, whatever its
+	 * case. Falsify: hand the defaults too — the Shield's kernel reads
+	 * more patterns than it takes and asks no question at all.
+	 */
+	public function addedIsWhatTheApplicationAddedToTheDefaults(): bool
+	{
+		$plain = (new Subject)->added();
+		$logger = (new Subject)
+			->addRemove(['~^shop_~i', '~tenant~'])
+			->addQueryNames(['ref', 'a~b']);
+		$added = $logger->added();
+		$whole = $added['names'][2] ?? '~^$~';
+		
+		return $plain === ['names' => []]
+			&& array_slice($added['names'], 0, 2) === ['~^shop_~i', '~tenant~']
+			&& count($added['names']) === 4
+			&& preg_match($whole, 'REF') === 1
+			&& preg_match($whole, ' ref ') === 1
+			&& preg_match($whole, 'referer') === 0
+			&& preg_match($whole, 'xref') === 0
+			&& preg_match($added['names'][3], 'a~b') === 1
+			&& preg_match($added['names'][3], 'ab') === 0;
 	}
 	
 	public function redactsThePwdAbbreviation(): bool

@@ -3,16 +3,25 @@ declare(strict_types=1);
 
 namespace Ovos\Plugins\Codesafe;
 
+use Ovos\Codesafe\Shield\Armed;
 use Ovos\Codesafe\Shield\Facts;
+use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Codesafe\Shield\Verdict;
 use Ovos\Controller\Plugin;
+use Ovos\Pdo\Profiler\Collector;
+use Ovos\Response;
 use Ovos\Response\Html;
 use Ovos\Service\Codesafe\Sender;
 use Ovos\Service\Codesafe\Shield as Service;
+use Ovos\Service\Logger;
 use Override;
 use Throwable;
 
+use function class_exists;
+use function is_numeric;
 use function max;
+use function strcasecmp;
+use function stripos;
 
 /**
  * The Shield's controller plugin: the request is judged before the action
@@ -33,7 +42,13 @@ use function max;
  * it runs (authed()): after the plugin that sets the app's user; what that
  * user may do only where the app answers can(), and whether a browser
  * session proved them only where it answers session(). A door the app
- * answers observes() for is judged and counted, never refused.
+ * answers observes() for is judged and counted, never refused and never
+ * held. On the way out an
+ * answer carries codesafe's decoy path in a header (baited()) for a caller
+ * the app says is not signed in: the caller's own where no cache keeps
+ * the answer, the one every reader gets on a GET's error. A request of
+ * such a caller that carries an attack's marks is armed, and what the app
+ * then did with it is reported once (witnessed()).
  * Inert on the CLI and whenever the Service says it is not enabled; fails
  * open on anything thrown — the shield may never be why a page does not
  * load.
@@ -46,6 +61,18 @@ class Shield extends Plugin
 	
 	public const string HEADER_RULE = 'X-Shield-Rule';
 	
+	/** the statements of one request the database witness reads at most */
+	public const int STATEMENTS_MAX = 256;
+	
+	/** the service that judged this request and passed it; null for none */
+	protected ?Service $shield = null;
+	
+	/** the request as that service read it, kept for the decoy's header on the way out (baited()) */
+	protected ?Facts $passed = null;
+	
+	/** the request armed, where the kernel armed it (Service::arm()); null for none */
+	protected ?Armed $armed = null;
+	
 	#[Override]
 	public function preDispatch(): void
 	{
@@ -55,13 +82,7 @@ class Shield extends Plugin
 		}
 		try
 		{
-			$shield = new Service(
-				Sender::configOf($this->app->getConfig()),
-				Sender::cachePrefix($this->app),
-				null,
-				$this->reporter(),
-			);
-			$this->handle($shield);
+			$this->handle($this->service());
 		}
 		catch(Throwable)
 		{
@@ -69,10 +90,154 @@ class Shield extends Plugin
 		}
 	}
 	
+	#[Override]
+	public function postDispatch(): void
+	{
+		try
+		{
+			$this->baited($this->app->getResponse());
+		}
+		catch(Throwable)
+		{
+			// the answer goes out as the app made it
+		}
+		try
+		{
+			$this->witnessed($this->app->getResponse());
+		}
+		catch(Throwable)
+		{
+			// a witness never changes the answer
+		}
+	}
+	
 	/**
-	 * The request judged (verdict()), and a block made the app's response:
-	 * the refusal is set and the controller marked dispatched, so its action
-	 * never runs. Nothing while the service is not enabled
+	 * The request judged by $shield: the refusal where a rule blocks it,
+	 * else null, and a request that is not blocked is kept for the way out
+	 * (baited())
+	 */
+	protected function judged(
+		Service $shield,
+	): ?Html
+	{
+		$facts = $this->facts($shield);
+		$observes = $this->observes();
+		$verdict = $this->verdict($shield, $facts, $observes);
+		if($verdict->isBlock() && $verdict->rule !== null)
+		{
+			return self::response((int)$verdict->rule['id'], $verdict->status(), $verdict->retryAfter);
+		}
+		if($verdict->isBlock())
+		{
+			return null;
+		}
+		$this->shield = $shield;
+		$this->passed = $facts;
+		// an app that cannot say who is signed in has no request of no one
+		if($this->authed() === false)
+		{
+			$began = $_SERVER['REQUEST_TIME_FLOAT'] ?? null;
+			$this->armed = $shield->arm($facts, $verdict, is_numeric($began) ? (float)$began : null);
+		}
+		// before the action runs: only codesafe's signed refusal of this request ends it here; a door that only
+		// observes is never held
+		$held = $this->armed === null || $observes ? null : $shield->hold($this->armed, $facts);
+		if($held !== null)
+		{
+			// a refusal is neither baited nor witnessed on the way out
+			$this->armed = null;
+			$this->passed = null;
+			
+			return self::response(0, $held->status());
+		}
+		
+		return null;
+	}
+	
+	/**
+	 * $response with codesafe's decoy path in the header Kernel::HEADER_BAIT
+	 * where one is handed (Service::bait()): the request was judged and not
+	 * blocked, and the app says the caller is not signed in — asked now,
+	 * after the action, which may have signed them in. An app that cannot
+	 * say who is signed in hands none. The path stands at the host's root
+	 */
+	protected function baited(
+		Response $response,
+	): void
+	{
+		if($this->shield === null || $this->passed === null || $this->authed() !== false)
+		{
+			return;
+		}
+		$bait = $this->shield->bait($this->passed, $response->getHttpCode());
+		if($bait !== null)
+		{
+			$response->setHeader(Kernel::HEADER_BAIT, $bait);
+		}
+	}
+	
+	/**
+	 * What the app did with an armed request, told to its witnesses and
+	 * reported once (Service::landed()): the statements the profiler kept,
+	 * where the app runs one, an HTML response's content, and the time the
+	 * request took. Reads only; $response goes out as the app made it
+	 */
+	protected function witnessed(
+		Response $response,
+	): void
+	{
+		$armed = $this->armed;
+		$this->armed = null;
+		if($this->shield === null || $this->passed === null || $armed === null)
+		{
+			return;
+		}
+		// the profiler's class is loaded only where a connection uses it
+		if($armed->wants(Armed::DATABASE) && class_exists(Collector::class, false))
+		{
+			$read = 0;
+			foreach(Collector::getInstance()->getQueries() as $query)
+			{
+				if($read >= self::STATEMENTS_MAX)
+				{
+					break;
+				}
+				$read++;
+				$armed->statement((string)$query['sql']);
+			}
+		}
+		if($armed->wants(Armed::CONTENT) && $response instanceof Html)
+		{
+			$armed->answered(self::isHtml($response), (string)$response->get());
+		}
+		$armed->took();
+		$this->shield->landed($armed, $this->passed);
+	}
+	
+	/**
+	 * Whether a response goes out as HTML: its Content-Type says so, or it
+	 * names none. Of a name set in two spellings the last one is sent
+	 */
+	protected static function isHtml(
+		Response $response,
+	): bool
+	{
+		$html = true;
+		foreach($response->getHeaders() as $name => $header)
+		{
+			if(strcasecmp((string)$name, 'Content-Type') === 0)
+			{
+				$html = stripos((string)($header['value'] ?? ''), 'html') !== false;
+			}
+		}
+		
+		return $html;
+	}
+	
+	/**
+	 * The request judged (judged()), and a refusal made the app's response:
+	 * it is set and the controller marked dispatched, so its action never
+	 * runs. Nothing while the service is not enabled
 	 */
 	protected function handle(
 		Service $shield,
@@ -82,10 +247,9 @@ class Shield extends Plugin
 		{
 			return;
 		}
-		$verdict = $this->verdict($shield);
-		if($verdict->isBlock() && $verdict->rule !== null)
+		$refusal = $this->judged($shield);
+		if($refusal !== null)
 		{
-			$refusal = self::response((int)$verdict->rule['id'], $verdict->status(), $verdict->retryAfter);
 			$this->app->setResponse($refusal);
 			$this->getController()->setDispatched(true);
 		}
@@ -114,12 +278,14 @@ class Shield extends Plugin
 		return $response;
 	}
 	
-	/** the request judged as facts() reads it, refused only where observes() does not hold it back */
+	/** $facts judged, refused only where $observes, the plugin's observes(), does not hold it back */
 	protected function verdict(
 		Service $shield,
+		Facts $facts,
+		bool $observes,
 	): Verdict
 	{
-		return $shield->judge($this->facts($shield), $this->observes());
+		return $shield->judge($facts, $observes);
 	}
 	
 	/**
@@ -190,6 +356,18 @@ class Shield extends Plugin
 		return null;
 	}
 	
+	/** the Shield for this request: it reports through the Sender and reduces a question by the Logger's patterns */
+	protected function service(): Service
+	{
+		return new Service(
+			Sender::configOf($this->app->getConfig()),
+			Sender::cachePrefix($this->app),
+			null,
+			$this->reporter(),
+			own: $this->patterns(),
+		);
+	}
+	
 	/** where a match goes: the codesafe Sender's security channel, when the app runs one */
 	protected function reporter(): ?callable
 	{
@@ -207,5 +385,27 @@ class Shield extends Plugin
 		}
 		
 		return null;
+	}
+	
+	/**
+	 * What the app added to its Logger's patterns, read when a held request's question is written: the question
+	 * is reduced by them as the Sender's reports are. Nothing where the app runs no Logger service, as the Sender
+	 * then scrubs with the defaults alone
+	 */
+	protected function patterns(): callable
+	{
+		$container = $this->container;
+		
+		return static function() use ($container): array
+		{
+			if($container->isRegistered(Logger::SYMBOL) === false)
+			{
+				return [];
+			}
+			// a Logger that cannot be built throws here: the kernel then asks nothing
+			$logger = $container->get(Logger::SYMBOL);
+			
+			return $logger instanceof Logger ? $logger->added() : [];
+		};
 	}
 }

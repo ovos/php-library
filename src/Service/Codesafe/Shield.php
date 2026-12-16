@@ -8,6 +8,7 @@ use Ovos\Application;
 use Ovos\ArrayObject;
 use Ovos\Cache\Prefixer;
 use Ovos\Client;
+use Ovos\Codesafe\Shield\Armed;
 use Ovos\Codesafe\Shield\Consent;
 use Ovos\Codesafe\Shield\Facts;
 use Ovos\Codesafe\Shield\Kernel;
@@ -143,20 +144,36 @@ class Shield
 	
 	protected ?Closure $report;
 	
+	/** the transport of a held request's question (hold()); null leaves it to the kernel */
+	protected ?Closure $ask;
+	
+	/** the patterns the app added to its Logger, read when a question is written; null for none */
+	protected ?Closure $own;
+	
+	/** the request being served, where the kernel armed it (arm()); null for none */
+	protected static ?Armed $armed = null;
+	
 	/**
 	 * @param ?ArrayObject $config the `codesafe` config block (Sender::configOf)
 	 * @param ?string $prefix the install's cache prefix (Sender::cachePrefix)
 	 * @param ?callable $http a transport for tests; null = the framework's stream client (transport())
 	 * @param ?callable $report where a match goes — the Sender's reportRefusal; null = counted, not reported
+	 * @param ?callable $ask a transport of a held request's question for tests; null leaves it to the kernel
+	 * @param ?callable(): array $own what the app added to its Logger (Logger::added()), which a held request's
+	 *     question is reduced by as a report is; null = nothing
 	 */
 	public function __construct(
 		protected ?ArrayObject $config,
 		protected ?string $prefix = null,
 		?callable $http = null,
 		?callable $report = null,
+		?callable $ask = null,
+		?callable $own = null,
 	)
 	{
 		$this->http = $http === null ? null : Closure::fromCallable($http);
+		$this->ask = $ask === null ? null : Closure::fromCallable($ask);
+		$this->own = $own === null ? null : Closure::fromCallable($own);
 		$this->report = $report === null ? null : Closure::fromCallable($report);
 	}
 	
@@ -226,11 +243,18 @@ class Shield
 	 */
 	public function file(): string
 	{
-		$dir = trim((string)($this->shieldConfig()['dir'] ?? ''));
-		if($dir === '')
-		{
-			$dir = rtrim(sys_get_temp_dir(), '/\\') . '/' . self::DIR;
-		}
+		return $this->beside('shield');
+	}
+	
+	/**
+	 * A record of this install kept beside the kernel's: file()'s folder, made where it is missing, and its
+	 * name under another first word
+	 */
+	public function beside(
+		string $word,
+	): string
+	{
+		$dir = $this->places('')[0];
 		// a folder that cannot be made or written (a file in its place, one another user of a shared temp dir made) falls
 		// back to the temp dir itself
 		if((is_dir($dir) === false && @mkdir($dir, 0700, true) === false) || is_writable($dir) === false)
@@ -238,7 +262,36 @@ class Shield
 			$dir = rtrim(sys_get_temp_dir(), '/\\');
 		}
 		
-		return rtrim($dir, '/\\') . '/shield-' . substr(hash('sha256', $this->keyPrefix() . '|' . (string)$this->config?->key), 0, 16) . '.json';
+		return rtrim($dir, '/\\') . '/' . $this->named($word);
+	}
+	
+	/**
+	 * Where beside() may have put a record, the folder it tries first and the one it falls back to, and
+	 * nothing made: the command line reads what the web's PHP wrote, and a folder it made would be its
+	 * user's, which the web's cannot write. With '' the folders themselves
+	 *
+	 * @return list<string>
+	 */
+	public function places(
+		string $word,
+	): array
+	{
+		$temp = rtrim(sys_get_temp_dir(), '/\\');
+		$dir = trim((string)($this->shieldConfig()['dir'] ?? ''));
+		$dir = $dir === '' ? $temp . '/' . self::DIR : rtrim($dir, '/\\');
+		$name = $word === '' ? '' : '/' . $this->named($word);
+		
+		return [$dir . $name, $temp . $name];
+	}
+	
+	/** a record's file name: its first word, then the install's prefix and key as 16 hex characters */
+	protected function named(
+		string $word,
+	): string
+	{
+		$install = hash('sha256', $this->keyPrefix() . '|' . (string)$this->config?->key);
+		
+		return $word . '-' . substr($install, 0, 16) . '.json';
 	}
 	
 	public function kernel(): Kernel
@@ -251,6 +304,8 @@ class Shield
 			$this->report,
 			platforms: $this->platforms(),
 			callerTold: $this->callerTold(),
+			ask: $this->ask,
+			own: $this->own,
 		);
 	}
 	
@@ -313,10 +368,13 @@ class Shield
 	 * kernel's headers and user agent, the timeout on the connection and the
 	 * read alike, no redirect (the door answers where it is asked), the body
 	 * capped, best-effort: a failure of any kind is `status 0`, which the
-	 * kernel reads as `failed` and keeps the rules it has. Never throws
+	 * kernel reads as `failed` and keeps the rules it has. `address` is where
+	 * the stream connected, codesafe's own address as no proxy is set here:
+	 * a held request's question goes there (Kernel::learn()), so no name is
+	 * resolved for it. Never throws
 	 *
 	 * @param list<string> $headers `Name: value` lines
-	 * @return array{status: int, headers: array<string, string>, body: string}
+	 * @return array{status: int, headers: array<string, string>, body: string, address?: string}
 	 */
 	public function transport(
 		string $url,
@@ -345,7 +403,14 @@ class Shield
 				return ['status' => 0, 'headers' => [], 'body' => ''];
 			}
 			
-			return ['status' => $status, 'headers' => self::headersOf($request->getResponseMetaData()), 'body' => (string)$request->getResponse()];
+			$answer = [
+				'status' => $status,
+				'headers' => self::headersOf($request->getResponseMetaData()),
+				'body' => (string)$request->getResponse(),
+			];
+			$address = $request->getPeerAddress();
+			
+			return $address === null ? $answer : $answer + ['address' => $address];
 		}
 		catch(Throwable)
 		{
@@ -483,6 +548,94 @@ class Shield
 		}
 		
 		return $this->kernel()->handle($facts, $consent);
+	}
+	
+	/**
+	 * The request armed, after judge() let it pass (Kernel::arm()): what the
+	 * app's witnesses speak to until landed(). null where the kernel arms
+	 * nothing, and while the shield is not enabled. $started is when the
+	 * request began, in seconds
+	 */
+	public function arm(
+		Facts $facts,
+		Verdict $verdict,
+		?float $started = null,
+	): ?Armed
+	{
+		self::$armed = $this->isEnabled() ? $this->kernel()->arm($facts, $this->consent(), $verdict, $started) : null;
+		
+		return self::$armed;
+	}
+	
+	/**
+	 * The armed request being served, for the witnesses only the app has: a
+	 * statement it sends (Armed::statement()), a URL it asks for
+	 * (fetched()), a change of its users or its sign-up (user()). null while
+	 * nothing is armed: `Shield::witness()?->fetched($url)` costs nothing then
+	 */
+	public static function witness(): ?Armed
+	{
+		return self::$armed;
+	}
+	
+	/**
+	 * The armed request held before the app runs it (Kernel::hold()): the
+	 * refusal where codesafe's signed answer refuses it, and the request is
+	 * armed no longer; null to let it run — also where the ruleset's hold
+	 * is off and the request is only reported
+	 */
+	public function hold(
+		Armed $armed,
+		Facts $facts,
+	): ?Verdict
+	{
+		$refusal = $this->isEnabled() ? $this->kernel()->hold($armed, $facts, $this->consent()) : null;
+		if($refusal !== null)
+		{
+			self::$armed = null;
+		}
+		
+		return $refusal;
+	}
+	
+	/**
+	 * What the witnesses of an armed request saw, reported once through the
+	 * Sender (Kernel::landed()); the request is armed no longer. Whether a
+	 * report went out
+	 */
+	public function landed(
+		Armed $armed,
+		Facts $facts,
+	): bool
+	{
+		self::$armed = null;
+		
+		return $this->isEnabled() && $this->kernel()->landed($armed, $facts);
+	}
+	
+	/**
+	 * The decoy's path to hand the caller of $facts in the response header
+	 * Kernel::HEADER_BAIT, at the answer's $status (Kernel::bait()): a path
+	 * the app does not serve, which codesafe watches for — the caller's own,
+	 * or on a GET's or a HEAD's error the one every reader gets. null where
+	 * none is handed, and while the shield is not enabled
+	 */
+	public function bait(
+		Facts $facts,
+		?int $status = null,
+	): ?string
+	{
+		return $this->isEnabled() ? $this->kernel()->bait($facts, $this->consent(), $status) : null;
+	}
+	
+	/**
+	 * The decoy's path for the app's robots answer, as `Disallow: <path>`:
+	 * the same for every reader. An app served under a folder puts the
+	 * folder before it; '' while the shield is not enabled
+	 */
+	public function decoyPath(): string
+	{
+		return $this->isEnabled() ? Kernel::decoyPath((string)$this->config?->key) : '';
 	}
 	
 	/**

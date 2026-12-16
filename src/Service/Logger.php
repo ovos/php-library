@@ -14,11 +14,14 @@ use Ovos\Logger\Writer;
 use Ovos\Service;
 use Throwable;
 
+use function array_diff;
 use function array_merge;
+use function array_values;
 use function count;
 use function date;
 use function explode;
 use function get_class;
+use function get_class_vars;
 use function implode;
 use function in_array;
 use function is_array;
@@ -31,6 +34,7 @@ use function mb_substr;
 use function method_exists;
 use function min;
 use function preg_match;
+use function preg_quote;
 use function preg_replace_callback;
 use function preg_split;
 use function rawurldecode;
@@ -234,6 +238,26 @@ class Logger extends Service implements Writer
 	public function getQueryNames(): array
 	{
 		return $this->queryNames;
+	}
+	
+	/**
+	 * What this application added to the defaults, as the patterns the
+	 * Shield's kernel asks of a parameter's name before it puts a question
+	 * about a held request (Kernel's `own`): the patterns of addRemove()
+	 * as they are, a name of addQueryNames() as that whole name
+	 *
+	 * @return array{names: list<string>}
+	 */
+	public function added(): array
+	{
+		$defaults = get_class_vars(self::class);
+		$names = array_diff($this->remove, $defaults['remove']);
+		foreach(array_diff($this->queryNames, $defaults['queryNames']) as $name)
+		{
+			$names[] = '~^\s*' . preg_quote((string)$name, '~') . '\s*$~i';
+		}
+		
+		return ['names' => array_values($names)];
 	}
 	
 	/** Extra username field patterns, such as an application's own login field. */

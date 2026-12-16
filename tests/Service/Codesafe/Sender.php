@@ -9,6 +9,7 @@ use Exception;
 use Ovos\Application;
 use Ovos\ArrayObject;
 use Ovos\Cache\Prefixer;
+use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Container;
 use Ovos\Controller;
 use Ovos\Controller\Plugin;
@@ -28,6 +29,7 @@ use Ovos\Service\Logger;
 use Ovos\Services;
 use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
+use ReflectionClass;
 use RuntimeException;
 use Throwable;
 use WeakReference;
@@ -36,6 +38,7 @@ use function apcu_delete;
 use function apcu_enabled;
 use function array_column;
 use function array_filter;
+use function array_intersect;
 use function array_key_exists;
 use function array_keys;
 use function array_map;
@@ -43,8 +46,10 @@ use function array_merge;
 use function array_push;
 use function array_shift;
 use function array_slice;
+use function array_unique;
 use function bin2hex;
 use function count;
+use function file_get_contents;
 use function function_exists;
 use function gc_collect_cycles;
 use function in_array;
@@ -53,6 +58,7 @@ use function json_encode;
 use function mb_strlen;
 use function Ovos\container;
 use function preg_match;
+use function preg_match_all;
 use function preg_quote;
 use function random_bytes;
 use function range;
@@ -621,6 +627,34 @@ class Sender extends Test
 				=== 'shop:' . CodesafeSender::SECURITY_PREFIX . 'shield:' . $minute
 			&& CodesafeSender::securityKey('shop', $minute, true)
 				!== CodesafeSender::securityKey('shop', $minute);
+	}
+	
+	/**
+	 * RULE: every kind the Shield's kernel reports under is on the sender's
+	 * list and leaves on the Shield's budget. The kinds are read off the
+	 * kernel's source, so a kind it gains is asked for here. Falsify: leave
+	 * a kind off the list — its report is dropped without a word; count it
+	 * against the app's cap — an app that spent its cap loses the report.
+	 */
+	public function everyKindTheKernelNamesIsSentOnTheShieldsBudget(): bool
+	{
+		$source = (string)(new ReflectionClass(Kernel::class))->getFileName();
+		preg_match_all('/\bKIND\w* = \'(shield_[a-z_]+)\'/', (string)file_get_contents($source), $named);
+		$dropped = [];
+		foreach(array_unique($named[1]) as $kind)
+		{
+			$sender = $this->makeSender();
+			// the app's cap is spent: only the Shield's budget lets a report out
+			$sender->securityAllowed = false;
+			$sender->reportRefusal($kind, 'shield line');
+			if(in_array($kind, CodesafeSender::SECURITY_KINDS, true) === false || $sender->queueCount() !== 1)
+			{
+				$dropped[] = $kind;
+			}
+		}
+		$known = ['shield_observe', 'shield_block', 'shield_rate', 'shield_landed', 'shield_hold'];
+		
+		return $dropped === [] && count(array_intersect($known, $named[1])) === 5;
 	}
 	
 	/**

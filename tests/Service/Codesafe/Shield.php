@@ -7,29 +7,51 @@ use Ovos\Application;
 use Ovos\ArrayObject;
 use Ovos\Client;
 use Ovos\Codesafe\Shield\Facts;
+use Ovos\Codesafe\Shield\Hold;
 use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Codesafe\Shield\Platform;
 use Ovos\Codesafe\Shield\Ruleset;
 use Ovos\Codesafe\Shield\Verdict;
 use Ovos\Codesafe\Shield\Wordpress;
+use Ovos\Container;
 use Ovos\Controller;
 use Ovos\Plugins\Codesafe\Shield as Plugin;
+use Ovos\Response;
+use Ovos\Response\Html;
 use Ovos\Service\Codesafe\Shield as Subject;
+use Ovos\Service\Logger;
 use Ovos\Test;
 use Ovos\Test\Internal;
 use ReflectionClass;
 use ReflectionProperty;
+use RuntimeException;
+use Throwable;
 
+use function Ovos\container;
 use function apcu_enabled;
 use function array_fill;
+use function array_filter;
 use function array_map;
+use function array_unique;
 use function class_exists;
 use function count;
+use function dechex;
+use function fclose;
+use function fgets;
 use function function_exists;
+use function implode;
 use function in_array;
 use function intdiv;
 use function is_file;
+use function json_decode;
 use function ksort;
+use function ord;
+use function preg_match;
+use function preg_match_all;
+use function proc_close;
+use function proc_open;
+use function rawurlencode;
+use function rtrim;
 use function str_contains;
 use function str_repeat;
 use function str_starts_with;
@@ -39,6 +61,8 @@ use function sys_get_temp_dir;
 use function time;
 use function uniqid;
 use function unlink;
+
+use const PHP_BINARY;
 
 // the vendored kernel: guarded like every require of it, so a suite that
 // already holds a copy (the console's own) does not declare it twice
@@ -58,6 +82,14 @@ if(class_exists(Kernel::class, false) === false)
  */
 class Shield extends Test
 {
+	/** a JWT, a UUID, a hash and a generated key, as a path carries them */
+	protected const array TOKENS = [
+		'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk',
+		'3f2504e0-4f89-11d3-9a0c-0305e82c3301',
+		'9a7da2719ac2b3c12f911ef821fcfcbfc317914b',
+		'NCK4HYFTDw11vpCJTGU1FRXmGvAXFcYd',
+	];
+	
 	/** @var list<string> */
 	protected array $paths = [];
 	
@@ -149,6 +181,48 @@ class Shield extends Test
 			&& Subject::headersOf(null) === []
 			// the pull through the default transport on an unreachable console: failed, nothing thrown, the rules kept
 			&& $subject->pull() === Kernel::PULL_FAILED;
+	}
+	
+	/**
+	 * RULE: the default transport says where it connected: the address of
+	 * the stream's own connection, which the kernel keeps for a held
+	 * request's question, so no name is resolved for it. A request that
+	 * reached nothing says none. Falsify: say no address — with the hold on
+	 * an app on the framework's transport never asks codesafe.
+	 */
+	public function theDefaultTransportSaysWhereItConnected(): bool
+	{
+		$subject = new Subject($this->config(['detect' => true]), 'install-a');
+		$this->paths[] = $subject->file();
+		// a server in a process of its own: it prints its port and answers one request
+		$code = '$server = stream_socket_server("tcp://127.0.0.1:0");'
+			. ' echo substr(strrchr(stream_socket_get_name($server, false), ":"), 1), "\n";'
+			. ' $peer = stream_socket_accept($server, 20); $head = "";'
+			. ' while(str_contains($head, "\r\n\r\n") === false) { $piece = fread($peer, 2048); if($piece === "" || $piece === false) { break; } $head.= $piece; }'
+			. ' fwrite($peer, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"); fclose($peer);';
+		$server = proc_open([PHP_BINARY, '-r', $code], [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes);
+		if($server === false)
+		{
+			return false;
+		}
+		try
+		{
+			$port = (int)fgets($pipes[1]);
+			$reached = $subject->transport('http://127.0.0.1:' . $port . '/api/v1/shield', ['X-Console-Key: k'], 5000);
+			// the server answered its one request: the next reaches nothing
+			$after = $subject->transport('http://127.0.0.1:' . $port . '/api/v1/shield', ['X-Console-Key: k'], 1000);
+		}
+		finally
+		{
+			foreach($pipes as $pipe)
+			{
+				fclose($pipe);
+			}
+			proc_close($server);
+		}
+		
+		return $reached === ['status' => 200, 'headers' => ['content-length' => '2', 'connection' => 'close'], 'body' => 'ok', 'address' => '127.0.0.1']
+			&& $after === ['status' => 0, 'headers' => [], 'body' => ''];
 	}
 	
 	/**
@@ -684,6 +758,153 @@ class Shield extends Test
 	}
 	
 	/**
+	 * RULE: the service hands codesafe's decoy only while the shield is on:
+	 * the path for the app's robots answer is the kernel's for the project's
+	 * key, the same for every reader, and a caller's path holds it and this
+	 * hour's suffix for the caller's address; with detect off, under kill or
+	 * with the transport off both are nothing. Falsify: hand the path with the shield off — an app
+	 * whose owner switched it off still shows a path no rule watches.
+	 */
+	public function theServiceHandsTheDecoyOnlyWhileTheShieldIsOn(): bool
+	{
+		$post = new Facts('POST', '/x', 'Mozilla/5.0', '203.0.113.9');
+		$on = $this->subject(['detect' => true], 'install-decoy-' . uniqid());
+		$off = $this->subject(['detect' => false], 'install-decoy-' . uniqid());
+		$killed = $this->subject(['detect' => true, 'kill' => true], 'install-decoy-' . uniqid());
+		// the transport switched off: nothing is reported, so nothing is shown
+		$unplugged = $this->subject(['detect' => true], 'install-decoy-' . uniqid(), 304, ['enabled' => false]);
+		$word = Kernel::decoyWord('test-key');
+		$handed = (string)$on->bait($post, 200);
+		// this hour's, or the one before where the test began at an hour's last moment
+		$suffixes = [
+			Kernel::decoySuffix('test-key', '203.0.113.9', time()),
+			Kernel::decoySuffix('test-key', '203.0.113.9', time() - 3600),
+		];
+		
+		return strlen($word) === 16
+			&& $on->decoyPath() === '/_debug/' . $word
+			&& str_starts_with($handed, '/_debug/' . $word)
+			&& in_array(substr($handed, strlen('/_debug/' . $word)), $suffixes, true)
+			&& $on->bait(new Facts('GET', '/x', 'Mozilla/5.0', '203.0.113.9'), 200) === null
+			&& $off->decoyPath() === ''
+			&& $off->bait($post, 200) === null
+			&& $killed->decoyPath() === ''
+			&& $killed->bait($post, 200) === null
+			&& $unplugged->decoyPath() === ''
+			&& $unplugged->bait($post, 200) === null;
+	}
+	
+	/**
+	 * RULE: on the way out the plugin puts the decoy's path into
+	 * X-Debug-Link for a caller the app says is not signed in: the caller's
+	 * own path on a POST's answer, the path every reader gets on a GET's
+	 * from status 400 on, which a cache may keep. A GET
+	 * answered 200, a redirect, a caller who is signed in by the time the
+	 * action ended, an app that cannot say who is signed in, a request the
+	 * shield refused and one it never judged get none, and the response is
+	 * otherwise as the app made it. Falsify: hand it where authed() has no
+	 * answer — an app with its own sign-in shows every signed-in person a
+	 * path whose touch lists their address.
+	 */
+	public function thePluginHandsTheDecoyOnTheWayOutToACallerTheAppSaysIsNoOne(): bool
+	{
+		$blocking = $this->rule(5, 'uri', 'contains', '/evil', Ruleset::MODE_PROVEN);
+		$payload = [
+			'contract' => Ruleset::CONTRACT,
+			'dialect' => Ruleset::DIALECT,
+			'project' => 'p',
+			'rules' => [$blocking],
+		];
+		// one request through a plugin whose authed() answers $before at the judgement and $after on the way out,
+		// answered with $status: the header it was handed ('' for none), the refusal's status (0 for none), and
+		// whether the response's other headers and its code stayed
+		$sent = function(
+			string $method,
+			string $uri,
+			int $status,
+			?bool $before,
+			?bool $after,
+			bool $judge = true,
+		) use ($payload): array
+		{
+			$subject = $this->subject(['detect' => true, 'enforce' => true], 'install-bait-' . uniqid());
+			$record = Ruleset::fromPayload($payload, time())->toRecord(Kernel::sealKey('test-key'));
+			$subject->kernel()->store()->write($record);
+			$plugin = new class extends Plugin
+			{
+				public ?bool $answer = null;
+				
+				protected function authed(): ?bool
+				{
+					return $this->answer;
+				}
+			};
+			$plugin->answer = $before;
+			$saved = [$_SERVER, $_GET, $_POST];
+			$server = [
+				'REQUEST_METHOD' => $method,
+				'REQUEST_URI' => $uri,
+				'HTTP_USER_AGENT' => 'Mozilla/5.0',
+				'REMOTE_ADDR' => '203.0.113.9',
+			];
+			$_SERVER = $server + $_SERVER;
+			$_GET = [];
+			$_POST = [];
+			try
+			{
+				$refusal = $judge ? (fn(): ?Response => $this->judged($subject))->call($plugin) : null;
+			}
+			finally
+			{
+				[$_SERVER, $_GET, $_POST] = $saved;
+			}
+			$plugin->answer = $after;
+			$response = (new Html('made by the app'))->setHttpCode($status)->setHeader('X-App', 'kept');
+			$made = $response->getHeaders();
+			(fn() => $this->baited($response))->call($plugin);
+			$headers = $response->getHeaders();
+			$bait = (string)($headers[Kernel::HEADER_BAIT]['value'] ?? '');
+			unset($headers[Kernel::HEADER_BAIT]);
+			$untouched = $headers === $made && isset($made['X-App']) && $response->getHttpCode() === $status;
+			// the hook itself, on the app's own response, which may be this one
+			$own = (fn(): Response => $this->app->getResponse())->call($plugin);
+			$own->clearHeader(Kernel::HEADER_BAIT);
+			$plugin->postDispatch();
+			$hooked = (string)($own->getHeaders()[Kernel::HEADER_BAIT]['value'] ?? '');
+			$own->clearHeader(Kernel::HEADER_BAIT);
+			
+			return [$bait, $refusal?->getHttpCode() ?? 0, $untouched, $hooked];
+		};
+		$path = '~^/_debug/' . Kernel::decoyWord('test-key') . '[0-9a-f]{7}\z~';
+		[$posted, , $kept, $hooked] = $sent('POST', '/form', 200, false, false);
+		[$missing] = $sent('GET', '/nothing', 404, false, false);
+		$none = [
+			'a page' => $sent('GET', '/page', 200, false, false),
+			'a redirect' => $sent('POST', '/form', 302, false, false),
+			'signed in' => $sent('POST', '/form', 200, true, true),
+			'signed in by the action' => $sent('POST', '/login', 200, false, true),
+			'an app that cannot say' => $sent('POST', '/form', 200, null, null),
+			'refused' => $sent('POST', '/evil', 403, false, false),
+			'never judged' => $sent('POST', '/form', 200, false, false, false),
+		];
+		foreach($none as [$bait, , $untouched])
+		{
+			if($bait !== '' || $untouched === false)
+			{
+				return false;
+			}
+		}
+		
+		return preg_match($path, $posted) === 1
+			&& $kept
+			&& $hooked === $posted
+			&& $none['signed in'][3] === ''
+			&& $missing === Kernel::decoyPath('test-key')
+			&& $none['refused'][1] === 403
+			&& $none['a page'][1] === 0;
+	}
+	
+	/**
 	 * RULE: the plugin hands the request to the kernel signed in as its
 	 * authed() says — the seam an app whose sign-in is not Ovos\Service\Auth
 	 * overrides —, and the service reads an answer given as it is and none
@@ -850,5 +1071,247 @@ class Shield extends Test
 			&& $capableFacts->can('edit_posts') === true && $capable->isBlock() && ($capable->rule['id'] ?? null) === 11
 			&& count($capableReports) === 1 && $capableReports[0][0] === Verdict::KIND_BLOCK && $confirmed === false
 			&& $refused === [true, true, true, true, true, true, true] && $kept === array_fill(0, 8, [[], []]);
+	}
+	
+	/**
+	 * RULE: the question the kernel puts about a held request keeps
+	 * nothing in its URI that the Logger takes out of a report's URL
+	 * (removeFromUrl()): under every name the Logger's lists hold, in each
+	 * place a URL carries a named secret (secretShapes()), and for a token
+	 * in the path. The names are read from the Logger's own lists, so a
+	 * name added there is asked of the question here. Falsify: add a
+	 * pattern to the Logger's list alone — its value leaves the site in
+	 * the question.
+	 */
+	public function theQuestionKeepsNothingTheLoggerTakesOutOfAUrl(): bool
+	{
+		$logger = new Logger;
+		$patterns = new ReflectionProperty(Logger::class, 'remove');
+		$queryNames = new ReflectionProperty(Logger::class, 'queryNames');
+		$rule = implode(' ', $patterns->getValue($logger)) . ' ' . implode(' ', $queryNames->getValue($logger));
+		preg_match_all('~[A-Za-z0-9]{2,}~', $rule, $found);
+		$words = $found[0];
+		// each word of the rule, and each with the next: `api` and `key` make `apikey`, `api_key` and `api-key`;
+		// each without a last `s` too, as `codes?` names `code`
+		$names = $words;
+		foreach($words as $at => $word)
+		{
+			foreach(['', '_', '-'] as $glue)
+			{
+				$names[] = $word . $glue . ($words[$at + 1] ?? '');
+			}
+		}
+		foreach($names as $name)
+		{
+			$names[] = rtrim($name, 's');
+		}
+		$names = array_filter($names, static fn(string $name): bool => strlen($name) > 1);
+		$names = array_unique($names);
+		$secret = 'm4815162342q';
+		$cases = [];
+		foreach($names as $name)
+		{
+			foreach(self::secretShapes($name, $secret) as $uri)
+			{
+				$cases[] = [$uri, $secret];
+			}
+		}
+		foreach(self::TOKENS as $token)
+		{
+			foreach(['/x/' . $token . '/y', '/x/' . $token, '/x/' . $token . '?a=1', '/x/' . $token . '#top'] as $uri)
+			{
+				$cases[] = [$uri, $token];
+			}
+		}
+		$taken = 0;
+		$kept = [];
+		foreach($cases as [$uri, $hidden])
+		{
+			$report = $logger->removeFromUrl($uri);
+			if(str_contains($report, $hidden))
+			{
+				continue;
+			}
+			$taken++;
+			if(str_contains(Hold::reduced($uri), $hidden))
+			{
+				$kept[] = $uri;
+			}
+		}
+		
+		return $kept === []
+			&& $taken > 500
+			&& in_array('token', $names, true)
+			&& in_array('api_key', $names, true);
+	}
+	
+	/**
+	 * RULE: what the app added to its Logger reduces the question as it
+	 * reduces a report: the Shield hands the kernel the Logger's added
+	 * patterns, read when a question is written, so under a name the app
+	 * added the value goes from the question's URI wherever the Logger
+	 * takes it out of a report's URL, and a mark under such a name carries
+	 * no value. Falsify: build the kernel without them — an app's own token
+	 * parameter leaves the site in the question; read them when the Shield
+	 * is built — a pattern added by a later service is not applied.
+	 */
+	public function theAppsOwnPatternsReduceTheQuestion(): bool
+	{
+		if(function_exists('apcu_enabled') === false || apcu_enabled() === false)
+		{
+			return true;
+		}
+		$logger = new Logger;
+		$questions = [];
+		$ask = static function(string $url, array $headers, string $body) use (&$questions): array
+		{
+			$questions[] = (array)json_decode($body, true);
+			
+			return ['status' => 0, 'body' => ''];
+		};
+		$subject = new Subject(
+			$this->config(['detect' => true, 'enforce' => true]),
+			'install-own-' . uniqid(),
+			static fn(): array => ['status' => 304, 'headers' => [], 'body' => ''],
+			static fn(): bool => true,
+			$ask,
+			static fn(): array => $logger->added(),
+		);
+		$this->paths[] = $subject->file();
+		// added after the Shield and its kernel are built
+		$kernel = $subject->kernel();
+		$logger->addRemove(['~^shop_~i'])->addQueryNames(['ref']);
+		$secret = 'm4815162342q';
+		$uri = '/x.php?shop_id=' . $secret . '&ref=' . $secret . '&page=2';
+		$facts = new Facts(
+			'POST',
+			$uri,
+			'ua',
+			'203.0.113.7',
+			authed: false,
+			form: ['id' => "1' OR 1=1", 'shop_ref' => $secret . "' OR 1=1"],
+			headers: ['host' => 'site.test'],
+			callerKnown: true,
+		);
+		$facts->limitWith(['hold' => true] + Ruleset::LIMITS);
+		$armed = $kernel->arm($facts, $subject->consent(), Verdict::pass('none'), 100.0);
+		$kernel->hold($armed, $facts, $subject->consent());
+		$question = $questions[0] ?? [];
+		// the same names over the places a URL carries a secret: nothing the Logger takes out stays
+		$own = Hold::own($logger->added());
+		$taken = 0;
+		$kept = [];
+		foreach(['shop_id', 'SHOP_token2', 'ref'] as $name)
+		{
+			foreach(self::secretShapes($name, $secret) as $shaped)
+			{
+				if(str_contains($logger->removeFromUrl($shaped), $secret))
+				{
+					continue;
+				}
+				$taken++;
+				if(str_contains(Hold::reduced($shaped, $own), $secret))
+				{
+					$kept[] = $shaped;
+				}
+			}
+		}
+		
+		return ($question['uri'] ?? null) === '/x.php?shop_id=[redacted]&ref=[redacted]&page=2'
+			&& ($question['armed']['marks'] ?? null) === [
+				['param' => 'form:id', 'kinds' => ['sql'], 'value' => "1' OR 1=1"],
+				['param' => 'form:shop_ref', 'kinds' => ['sql']],
+			]
+			&& $kept === []
+			&& $taken >= 12;
+	}
+	
+	/**
+	 * RULE: the controller plugin builds its Shield with the patterns the
+	 * app's Logger service holds beyond the defaults, read at each call.
+	 * Without a Logger service nothing is handed over; one that is
+	 * registered and cannot be built throws, so the kernel asks nothing.
+	 * Falsify: build the Shield without them — the plugin's questions are
+	 * reduced by the kernel's rule alone; answer nothing for a Logger that
+	 * fails — the question leaves without the app's patterns.
+	 */
+	public function thePluginHandsTheLoggersPatternsToTheShield(): bool
+	{
+		$plugin = new class extends Plugin
+		{
+		};
+		$service = (fn(): Subject => $this->service())->call($plugin);
+		$own = (new ReflectionProperty(Subject::class, 'own'))->getValue($service);
+		$broken = (new Container)->registerCallable(Logger::SYMBOL, static fn() => throw new RuntimeException('down'));
+		$handed = [];
+		foreach(['none' => new Container, 'broken' => $broken] as $what => $container)
+		{
+			$other = new class extends Plugin
+			{
+			};
+			(new ReflectionProperty(Plugin::class, 'container'))->setValue($other, $container);
+			$patterns = (fn(): callable => $this->patterns())->call($other);
+			try
+			{
+				$handed[$what] = $patterns();
+			}
+			catch(Throwable $thrown)
+			{
+				$handed[$what] = $thrown->getMessage();
+			}
+		}
+		if($handed !== ['none' => [], 'broken' => 'down'])
+		{
+			return false;
+		}
+		try
+		{
+			$logger = container()->get(Logger::SYMBOL);
+		}
+		catch(Throwable)
+		{
+			// an application without a Logger service scrubs with the defaults: nothing is handed over
+			return $own !== null && $own() === [];
+		}
+		$before = $own();
+		$logger->addRemove(['~^codesafe_test_own_~']);
+		
+		return in_array('~^codesafe_test_own_~', $before['names'], true) === false
+			&& in_array('~^codesafe_test_own_~', $own()['names'], true);
+	}
+	
+	/**
+	 * Where a URL carries a secret under a name: as a parameter, behind a
+	 * `#`, a second `?` or an `&` in the path, with a line end or an escape
+	 * in the name, in a URL, a path or a pair inside a value or a name, as
+	 * a path's segment, also behind a `#` or an `&`
+	 *
+	 * @return list<string>
+	 */
+	protected static function secretShapes(
+		string $name,
+		string $secret,
+	): array
+	{
+		$escaped = '%' . dechex(ord($name[0])) . substr($name, 1);
+		
+		return [
+			'/?' . $name . '=' . $secret,
+			'/?a=1&' . $name . '=' . $secret . '&b=2',
+			'/x#' . $name . '=' . $secret,
+			'/?a#' . $name . '=' . $secret,
+			'/?a?' . $name . '=' . $secret,
+			'/x&' . $name . '=' . $secret . '/z?b=2',
+			'/?' . $name . '%0A=' . $secret,
+			'/?' . $escaped . '=' . $secret,
+			'/?next=' . rawurlencode('https://x.example/?' . $name . '=' . $secret),
+			'/?next=' . rawurlencode('/x/' . $name . '/' . $secret),
+			'/x/' . $name . '/' . $secret . '/y',
+			'/x#a/' . $name . '/' . $secret . '/y',
+			'/x&a/' . $name . '/' . $secret . '/y',
+			'/?' . rawurlencode($name . '=' . $secret) . '=1',
+			'/?a=1&' . $name . '=' . $secret . '#x&b=2',
+			'/x?next=' . rawurlencode($name . '=' . $secret),
+		];
 	}
 }

@@ -8,12 +8,18 @@ use Ovos\Stream\Request as HttpRequest;
 use Throwable;
 use RuntimeException;
 
+use function fclose;
+use function fgets;
 use function fopen;
 use function fwrite;
+use function proc_close;
+use function proc_open;
 use function rewind;
 use function stream_wrapper_register;
 use function stream_wrapper_unregister;
 use function stripos;
+
+use const PHP_BINARY;
 
 /**
  * Request
@@ -333,6 +339,67 @@ class Request extends Test
 			&& $request->getResponse() === null
 			&& $request->getResponseMetaData() === null
 			&& $request->getMeasurement()->getTotalTime() !== null;
+	}
+	
+	/**
+	 * RULE: after a request the client tells the address its connection was
+	 * made to, without the port; null where the stream is no socket, and
+	 * null again after a request that opened nothing. Falsify: keep the last
+	 * address over a failed request — a caller reads where an earlier
+	 * request went as where this one did.
+	 */
+	public function thePeerAddressIsTheConnectionsOwn(): bool
+	{
+		// a server in a process of its own: it prints its port and answers one request
+		$code = '$server = stream_socket_server("tcp://127.0.0.1:0");'
+			. ' echo substr(strrchr(stream_socket_get_name($server, false), ":"), 1), "\n";'
+			. ' $peer = stream_socket_accept($server, 20); $head = "";'
+			. ' while(str_contains($head, "\r\n\r\n") === false) { $piece = fread($peer, 2048); if($piece === "" || $piece === false) { break; } $head.= $piece; }'
+			. ' fwrite($peer, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"); fclose($peer);';
+		$server = proc_open([PHP_BINARY, '-r', $code], [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes);
+		if($server === false)
+		{
+			return false;
+		}
+		try
+		{
+			$port = (int)fgets($pipes[1]);
+			$request = new HttpRequest('http://127.0.0.1:' . $port . '/');
+			$fresh = $request->getPeerAddress();
+			$request->setTimeout(5)->invoke();
+			$reached = [$request->getResponse(), $request->getPeerAddress()];
+			// the server answered its one request: the next opens nothing
+			$request->setTimeout(1)->setBestEffort()->invoke();
+			$after = [$request->getResponse(), $request->getPeerAddress()];
+		}
+		finally
+		{
+			foreach($pipes as $pipe)
+			{
+				fclose($pipe);
+			}
+			proc_close($server);
+		}
+		$memory = new class('http://localhost') extends HttpRequest
+		{
+			protected function openStream(
+				string $url,
+				mixed $context,
+			): mixed
+			{
+				$stream = fopen('php://memory', 'r+');
+				fwrite($stream, 'response');
+				rewind($stream);
+				
+				return $stream;
+			}
+		};
+		$memory->invoke();
+		
+		return $fresh === null
+			&& $reached === ['ok', '127.0.0.1']
+			&& $after === [null, null]
+			&& [$memory->getResponse(), $memory->getPeerAddress()] === ['response', null];
 	}
 	
 	protected function headerHas(

@@ -22,12 +22,14 @@ use function is_resource;
 use function is_string;
 use function json_decode;
 use function json_encode;
+use function preg_match;
 use function preg_split;
 use function str_contains;
 use function str_starts_with;
 use function stream_context_create;
 use function stream_get_contents;
 use function stream_get_meta_data;
+use function stream_socket_get_name;
 use function strtolower;
 
 use const JSON_THROW_ON_ERROR;
@@ -73,6 +75,9 @@ class Request
 	 */
 	protected ?array $responseMetaData = null;
 	
+	/** the address the last request's connection was made to (getPeerAddress()) */
+	protected ?string $peerAddress = null;
+	
 	protected Measurement $measurement;
 	
 	protected bool $bestEffort = false;
@@ -101,6 +106,7 @@ class Request
 	{
 		$this->response = null;
 		$this->responseMetaData = null;
+		$this->peerAddress = null;
 		$this->measurement = new Measurement;
 		$this->getMeasurement()->start();
 		
@@ -154,6 +160,7 @@ class Request
 		
 		try
 		{
+			$this->peerAddress = self::peerOf($stream);
 			$response = stream_get_contents($stream, $this->responseLimit ?? -1);
 			$metadata = stream_get_meta_data($stream);
 			if($response === false || ($metadata['timed_out'] ?? false))
@@ -528,6 +535,40 @@ class Request
 	public function getResponseMetaData(): ?array
 	{
 		return $this->responseMetaData;
+	}
+	
+	/**
+	 * The address the last request's connection was made to, an IPv6 one
+	 * without its brackets: the host's own, or a proxy's where the context
+	 * names one. Null where nothing was opened or the stream is no socket
+	 */
+	public function getPeerAddress(): ?string
+	{
+		return $this->peerAddress;
+	}
+	
+	/**
+	 * The address a stream's socket is connected to, without its port; null
+	 * for a stream that is no TCP socket, which is not asked for a name
+	 *
+	 * @param resource $stream
+	 */
+	protected static function peerOf(
+		mixed $stream,
+	): ?string
+	{
+		$type = (string)(stream_get_meta_data($stream)['stream_type'] ?? '');
+		if(str_starts_with($type, 'tcp_socket') === false)
+		{
+			return null;
+		}
+		$name = stream_socket_get_name($stream, true);
+		if(is_string($name) === false || preg_match('~^\[?([0-9A-Fa-f:.]+)\]?:[0-9]+$~D', $name, $found) !== 1)
+		{
+			return null;
+		}
+		
+		return $found[1];
 	}
 	
 	public function getMeasurement(): Measurement

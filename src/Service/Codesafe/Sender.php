@@ -30,10 +30,12 @@ use function strtoupper;
 use function apcu_add;
 use function apcu_delete;
 use function apcu_enabled;
+use function apcu_exists;
 use function apcu_fetch;
 use function apcu_inc;
 use function apcu_store;
 use function array_chunk;
+use function array_keys;
 use function array_replace;
 use function array_slice;
 use function array_values;
@@ -71,6 +73,7 @@ use function min;
 use function preg_match;
 use function preg_replace;
 use function preg_split;
+use function realpath;
 use function rtrim;
 use function str_ends_with;
 use function str_replace;
@@ -263,6 +266,10 @@ class Sender extends Service
 		'shield_observe',
 		'shield_block',
 		'shield_rate',
+		// a request the Shield let pass and then saw land: what the app did with it
+		'shield_landed',
+		// a request the Shield would hold, or held and asked codesafe about
+		'shield_hold',
 	];
 	
 	/**
@@ -310,6 +317,9 @@ class Sender extends Service
 	 * the installed list's stamp last said, `lock` the worker saying it now
 	 */
 	public const string INVENTORY_PREFIX = 'ovos:codesafe:inventory:';
+	
+	/** the APCu keys of the compiled-script snapshot: `next` holds a pool's next one back for an hour */
+	public const string COMPILED_PREFIX = 'ovos:codesafe:compiled:';
 	
 	/** codesafe's InventoryPayload patterns: an item outside them would refuse the whole report */
 	public const string INVENTORY_PACKAGE = '~^[a-z0-9]([_.-]?[a-z0-9]+)*/[a-z0-9](([_.]|-{1,2})?[a-z0-9]+)*$~';
@@ -383,6 +393,14 @@ class Sender extends Service
 	
 	/** whether this flush took a kept batch along already: one a flush */
 	protected bool $carried = false;
+	
+	/**
+	 * The compiled-script report that waits for the pass's report of the same run: `for` that report's scan
+	 * id, `at` the snapshot's time, `report` what is sent once codesafe took the pass's own
+	 *
+	 * @var ?array{for: string, at: int, report: array}
+	 */
+	protected ?array $compiledPending = null;
 	
 	/**
 	 * Set while terminate() flushes: the response has ended, so the route
@@ -1024,6 +1042,19 @@ class Sender extends Service
 			if($this->app !== null && $this->app->isInterfaceCli() === false)
 			{
 				$this->maybeInventory();
+			}
+		}
+		catch(Throwable)
+		{
+			// never break the host application
+		}
+		
+		// the compiled-script snapshot too: one APCu read per request, OPcache read once an hour per pool
+		try
+		{
+			if($this->app !== null && $this->app->isInterfaceCli() === false)
+			{
+				$this->maybeCompiled();
 			}
 		}
 		catch(Throwable)
@@ -1998,7 +2029,11 @@ class Sender extends Service
 	/**
 	 * The pass alone — the report codesafe would get, or null when
 	 * nothing can be known (or this is not a CLI run); the CLI command prints
-	 * from it before posting. The web-reachable directories come from the
+	 * from it before posting. Where the web's PHP left a snapshot (Compiled),
+	 * the report carries its ini values as `posture.ini`, and what the
+	 * snapshot's scripts say waits as a report of its own, which
+	 * reportFiles() sends after this one (compiledReport()).
+	 * The web-reachable directories come from the
 	 * options, else codesafe.files.web, else Untracked::WEB_DEFAULT; the
 	 * release and environment are the ones the events carry.
 	 *
@@ -2023,20 +2058,32 @@ class Sender extends Service
 				return null;
 			}
 			
-			$web = $options['web'] ?? $this->config->files?->web ?? null;
-			if($web instanceof ArrayObject)
-			{
-				$web = array_values($web->getArrayCopy());
-			}
-			
-			return $this->untracked()->scan($found['root'], [
+			$web = $this->webDirs($options);
+			// the web's PHP settings and compiled scripts where its snapshot is at hand: never the command line's own
+			$snapshot = $this->compiledSnapshot($found['root']);
+			$report = $this->untracked()->scan($found['root'], [
 				'vcs' => $found['vcs'],
-				'web' => is_array($web) ? $web : Untracked::WEB_DEFAULT,
+				'web' => $web,
 				'mode' => (string)($options['mode'] ?? Untracked::MODE_BACKGROUND),
 				'timeout_ms' => (int)($options['timeout_ms'] ?? Untracked::TIMEOUT_MS),
 				'release' => self::currentRelease($this->config->release ?? null),
 				'environment' => $this->environment(),
+				'ini' => $snapshot['ini'] ?? null,
 			]);
+			$this->compiledPending = null;
+			$known = $report !== null && $snapshot !== null;
+			$compiled = $known ? $this->compiledReport($found, $web, $snapshot, $report) : null;
+			
+			if($compiled !== null)
+			{
+				$this->compiledPending = [
+					'for' => $report['scan']['id'],
+					'at' => $snapshot['at'],
+					'report' => $compiled,
+				];
+			}
+			
+			return $report;
 		}
 		catch(Throwable)
 		{
@@ -2062,12 +2109,246 @@ class Sender extends Service
 		try
 		{
 			$json = json_encode($report, JSON_INVALID_UTF8_SUBSTITUTE);
+			$code = $json === false ? 0 : $this->post('/api/v1/ingest/files', $json);
+			$this->followCompiled($report, $code);
 			
-			return $json === false ? 0 : $this->post('/api/v1/ingest/files', $json);
+			return $code;
 		}
 		catch(Throwable)
 		{
 			return 0;
+		}
+	}
+	
+	/**
+	 * Takes the web half's snapshot when it is due (Compiled): once an hour
+	 * per pool and by one worker, since the key that holds the next one back
+	 * lives an hour; only where the working-copy pass is set up
+	 * (codesafe.files.web), which is what reads it. Needs APCu
+	 */
+	protected function maybeCompiled(): void
+	{
+		if($this->isEnabled() === false
+			|| (string)$this->config->key === ''
+			|| ($this->config->files?->web ?? null) === null
+			|| function_exists('apcu_enabled') === false
+			|| apcu_enabled() === false)
+		{
+			return;
+		}
+		
+		$prefix = self::cachePrefix($this->app ?? null);
+		$next = (new Prefixer($prefix))->prefix(self::COMPILED_PREFIX . 'next');
+		
+		if(apcu_exists($next) || apcu_add($next, 1, Compiled::INTERVAL) === false)
+		{
+			return;
+		}
+		
+		$found = $this->workingCopy();
+		$root = $found === null ? false : realpath($found['root']);
+		
+		if($root === false)
+		{
+			return;
+		}
+		
+		$snapshot = $this->compiled()->snapshot($root, $this->webDirs(), time(), $this->vendorDir($root));
+		$file = (new Shield($this->config, $prefix))->beside(Compiled::FILE);
+		Compiled::write($file, Compiled::seal($snapshot, (string)$this->config->key));
+	}
+	
+	/** the sweep, its own method so a test can script what OPcache answers */
+	protected function compiled(): Compiled
+	{
+		return new Compiled;
+	}
+	
+	/**
+	 * The web-reachable folders: the options', else codesafe.files.web, else
+	 * Untracked::WEB_DEFAULT
+	 *
+	 * @return list<string>
+	 */
+	protected function webDirs(
+		array $options = [],
+	): array
+	{
+		$web = $options['web'] ?? $this->config->files?->web ?? null;
+		
+		if($web instanceof ArrayObject)
+		{
+			$web = array_values($web->getArrayCopy());
+		}
+		
+		return Untracked::webDirs(is_array($web) ? $web : Untracked::WEB_DEFAULT);
+	}
+	
+	/**
+	 * Composer's folder, whose files are the inventory's and never the
+	 * sweep's: where Composer's own class was loaded from, else `vendor`
+	 * under the working copy
+	 */
+	protected function vendorDir(
+		string $root,
+	): string
+	{
+		if(class_exists(InstalledVersions::class))
+		{
+			$file = (string)(new ReflectionClass(InstalledVersions::class))->getFileName();
+			$vendor = realpath(dirname($file, 2));
+			
+			if($vendor !== false)
+			{
+				return $vendor;
+			}
+		}
+		
+		return $root . '/vendor';
+	}
+	
+	/**
+	 * The snapshot the web's PHP last took of this working copy, or null:
+	 * none where the Shield's record is kept, one this project's key did not
+	 * seal, one of another folder, or one older than a day. The folders are
+	 * read, never made
+	 */
+	protected function compiledSnapshot(
+		string $root,
+	): ?array
+	{
+		$real = realpath($root);
+		$key = (string)$this->config->key;
+		$shield = new Shield($this->config, self::cachePrefix($this->app ?? null));
+		
+		foreach($real === false ? [] : $shield->places(Compiled::FILE) as $file)
+		{
+			$content = Compiled::read($file);
+			$snapshot = $content === null ? null : Compiled::open($content, $key);
+			
+			if($snapshot !== null && Compiled::fresh($snapshot, $real, time()))
+			{
+				return $snapshot;
+			}
+		}
+		
+		return null;
+	}
+	
+	/**
+	 * The cron half's report for a snapshot (Compiled::report()), or null:
+	 * the snapshot was reported before, or it holds nothing to say. The
+	 * repository's own list is asked for only when a script under a
+	 * web-reachable folder is not one the pass lists as untracked
+	 *
+	 * @param array{root: string, vcs: string} $found
+	 * @param list<string> $web
+	 * @param array<string, mixed> $snapshot
+	 * @param array<string, mixed> $report the pass's report of the same run
+	 */
+	protected function compiledReport(
+		array $found,
+		array $web,
+		array $snapshot,
+		array $report,
+	): ?array
+	{
+		if($this->compiledSent() === $snapshot['at'])
+		{
+			return null;
+		}
+		
+		$listed = [];
+		
+		foreach($report['findings'] as $finding)
+		{
+			if($finding['detector'] === Untracked::DETECTOR_FILE)
+			{
+				$listed[$finding['path']] = true;
+			}
+		}
+		
+		$asks = false;
+		
+		foreach($snapshot['compiled'] as $relative => $times)
+		{
+			$asks = $asks || (Untracked::reachable((string)$relative, $web) && isset($listed[$relative]) === false);
+		}
+		
+		$tracked = $asks ? $this->untracked()->tracked($found['root'], $found['vcs']) : null;
+		$built = Compiled::findings($snapshot['compiled'], array_keys($listed), $tracked, $found['root'], $web);
+		
+		if($built['findings'] === [])
+		{
+			$this->markCompiled($snapshot['at']);
+			
+			return null;
+		}
+		
+		return Compiled::report($found['root'], $built, count($snapshot['compiled']), [
+			'release' => $report['release'] ?? '',
+			'environment' => $report['environment'] ?? '',
+		]);
+	}
+	
+	/**
+	 * After the pass's report: the cron half's own, where one waits for this
+	 * very report and codesafe took it. A report codesafe took or refused for
+	 * good marks its snapshot as reported; one that did not get through goes
+	 * with the next pass
+	 */
+	protected function followCompiled(
+		array $report,
+		int $code,
+	): void
+	{
+		$pending = $this->compiledPending;
+		
+		if($pending === null || ($report['scan']['id'] ?? null) !== $pending['for'])
+		{
+			return;
+		}
+		
+		$this->compiledPending = null;
+		$json = $code === 202 ? json_encode($pending['report'], JSON_INVALID_UTF8_SUBSTITUTE) : false;
+		$sent = $json === false ? 0 : $this->post('/api/v1/ingest/files', $json);
+		
+		if($sent === 202 || ($sent >= 400 && $sent < 500))
+		{
+			$this->markCompiled($pending['at']);
+		}
+	}
+	
+	/** the time of the snapshot last reported, as its mark in one of the two places says; 0 for none */
+	protected function compiledSent(): int
+	{
+		$key = (string)$this->config->key;
+		$shield = new Shield($this->config, self::cachePrefix($this->app ?? null));
+		$sent = 0;
+		
+		foreach($shield->places(Compiled::SENT) as $file)
+		{
+			$content = Compiled::read($file);
+			$sent = max($sent, $content === null ? 0 : Compiled::sentAt($content, $key));
+		}
+		
+		return $sent;
+	}
+	
+	/** marks a snapshot as reported, in the first of the two places this user can write */
+	protected function markCompiled(
+		int $at,
+	): void
+	{
+		$key = (string)$this->config->key;
+		$shield = new Shield($this->config, self::cachePrefix($this->app ?? null));
+		
+		foreach($shield->places(Compiled::SENT) as $file)
+		{
+			if(Compiled::write($file, Compiled::sentMark($at, $key)))
+			{
+				return;
+			}
 		}
 	}
 	
