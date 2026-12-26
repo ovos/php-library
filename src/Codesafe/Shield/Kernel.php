@@ -233,6 +233,7 @@ use function array_column;
 use function array_combine;
 use function array_diff;
 use function array_diff_key;
+use function array_fill;
 use function array_filter;
 use function array_intersect;
 use function array_is_list;
@@ -244,6 +245,7 @@ use function array_pop;
 use function array_replace;
 use function array_search;
 use function array_slice;
+use function array_sum;
 use function array_unique;
 use function array_values;
 use function base64_decode;
@@ -258,6 +260,7 @@ use function clearstatcache;
 use function count;
 use function count_chars;
 use function decbin;
+use function dechex;
 use function dirname;
 use function curl_exec;
 use function curl_getinfo;
@@ -295,6 +298,7 @@ use function in_array;
 use function inet_ntop;
 use function inet_pton;
 use function ini_set;
+use function intval;
 use function intdiv;
 use function is_array;
 use function is_bool;
@@ -321,6 +325,7 @@ use function max;
 use function method_exists;
 use function microtime;
 use function min;
+use function octdec;
 use function ord;
 use function parse_str;
 use function posix_geteuid;
@@ -626,14 +631,21 @@ final class Facts
 	 * to 46 ms a MiB and copies the value twice; the URL test (offsite) up to
 	 * 17 ms a MiB, with the JIT or without (a value of tabs and newlines,
 	 * dropped once in each of its two readings), so 8 MiB of it alone takes
-	 * 120 ms and 16 MiB would take 270 ms; the host's HTML filter
+	 * 120 ms and 16 MiB would take 270 ms, and the two tests for an inside
+	 * address read a value as it does; the host's HTML filter
 	 * (wp_kses_post()) up to 6 s; every other test weighs 1, a regex too: the
 	 * JIT runs `+` in a line, and a pattern at the gate's ceiling
 	 * (`\w{0,1023}x`) costs 0.57 s a MiB, so one such test over a 16 MiB
 	 * upload takes 9 s. A regex the JIT runs without its early exit
 	 * (RegexGate::loops()) weighs as without the JIT (fileWeight())
 	 */
-	public const FILE_WEIGHTS = ['has_markup' => 4, 'offsite' => 2, 'unsafe_html' => 512];
+	public const FILE_WEIGHTS = [
+		'has_markup' => 4,
+		'offsite' => 2,
+		'unsafe_html' => 512,
+		'inside' => 2,
+		'cloud_metadata' => 2,
+	];
 	
 	/**
 	 * the weights where PCRE runs without its JIT (pcre.jit off, or a PHP
@@ -966,6 +978,23 @@ final class Facts
 	/** the bytes of the host's token for a browser session (who) a request keeps at most: a longer one is none */
 	public const WHO_MAX = 256;
 	
+	/** the capability a vpatch's `lacks:` asks of the host's `staff` alone (can()) */
+	public const STAFF = 'staff';
+	
+	/**
+	 * the role names a host tells at most (rolesOf()), and one of them: 3 to 64 plain characters, a blank
+	 * only inside
+	 */
+	public const ROLES_MAX = 16;
+	
+	public const ROLE = '~^[A-Za-z0-9_.:-][A-Za-z0-9_.: -]{1,62}[A-Za-z0-9_.:-]$~D';
+	
+	/**
+	 * @var ?array{names: list<string>, longest: int, claim: string} the roles the host told, as a mark is read by
+	 *     them (rolesOf()); null for none
+	 */
+	public readonly ?array $roles;
+	
 	/**
 	 * the decoded values a request's conditions test at most, every condition
 	 * of every rule together, judge and tally alike (Kernel::condition()): a
@@ -1114,7 +1143,8 @@ final class Facts
 	 * @param string $serverScript the script the server says runs, as serverScriptOf() reads it; '' where the host does not say
 	 * @param ?string $sentUri the request URI as the host handed it, before any decoding (REQUEST_URI, the request target);
 	 *     null where the caller has only a decoded one
-	 * @param ?array{authed: bool, can?: ?Closure(string): ?bool, nonce?: ?Closure(string, string): ?bool, session?: ?bool} $standing
+	 * @param ?array{authed: bool, can?: ?Closure(string): ?bool, nonce?: ?Closure(string, string): ?bool,
+	 *     session?: ?bool, staff?: ?bool} $standing
 	 *     the caller the request stands as until its handler signs one in — who code outside a handler runs as (WordPress's user
 	 *     at plugins_loaded) — signed in or not, and the host's answers for them; null where the host tells one caller (stood())
 	 * @param ?bool $session whether the host proved the caller by a browser session it checked (WordPress: the login cookie,
@@ -1127,6 +1157,12 @@ final class Facts
 	 *     longer is none; null where the host has none
 	 * @param bool $caseless true where the host routes a path without case (a Windows server): a `path` condition then
 	 *     reads it without case whatever its `ci`
+	 * @param ?array<int|string, mixed> $roles the names of the roles that carry an administrator's rights on this host
+	 *     (WordPress's `administrator`), as a request spells them: a request that names one carries a mark
+	 *     (Kernel::markOf()). Read by rolesOf(); none where the host gives none
+	 * @param ?bool $staff whether the signed-in caller is one of the people who run the site (WordPress: who may edit
+	 *     posts): false for a member who only has an account, null where the host does not say. A member is armed as a
+	 *     visitor is (Kernel::arm()), and `lacks:staff` is answered by this alone (can())
 	 */
 	public function __construct(
 		public readonly string $method,
@@ -1159,6 +1195,8 @@ final class Facts
 		public readonly ?bool $session = null,
 		?string $who = null,
 		public readonly bool $caseless = false,
+		?array $roles = null,
+		public readonly ?bool $staff = null,
 	)
 	{
 		$this->platforms = array_values(array_filter(
@@ -1167,6 +1205,53 @@ final class Facts
 		));
 		$this->standing = self::standingOf($standing);
 		$this->who = $who !== null && $who !== '' && strlen($who) <= self::WHO_MAX ? $who : null;
+		$this->roles = self::rolesOf($roles);
+	}
+	
+	/**
+	 * The roles a host says carry an administrator's rights, as a mark is
+	 * read by them (Kernel::markOf()): the names in ASCII lower case, each
+	 * once, ROLES_MAX at most, the longest one's length, and the pattern
+	 * that finds a claim inside a text — `role… :` or `role… =`, then a
+	 * name, alone or in a list. Null for none; what this gave is kept as it
+	 * is, for a copy of the request
+	 *
+	 * @param ?array<int|string, mixed> $given
+	 * @return ?array{names: list<string>, longest: int, claim: string}
+	 */
+	public static function rolesOf(
+		?array $given,
+	): ?array
+	{
+		if($given === null || isset($given['names'], $given['longest'], $given['claim']))
+		{
+			return $given;
+		}
+		$names = [];
+		$longest = 0;
+		foreach($given as $name)
+		{
+			$lower = is_string($name) && preg_match(self::ROLE, $name) === 1 ? strtolower($name) : '';
+			if($lower !== '' && count($names) < self::ROLES_MAX && in_array($lower, $names, true) === false)
+			{
+				$names[] = $lower;
+				$longest = max($longest, strlen($lower));
+			}
+		}
+		if($names === [])
+		{
+			return null;
+		}
+		$any = implode('|', array_map(static fn(string $name): string => str_replace('.', '\\.', $name), $names));
+		// `role`, the rest of its key, `:` or `=`, then the name: at once, or as one of a list's; a name is no part
+		// of a longer word
+		$before = 'role[a-z0-9_]{0,24}["\']?[\t\n\r ]{0,4}[:=][\t\n\r ]{0,4}(?:["\']?|\[[^\]]{0,256}?(?<![A-Za-z0-9_-]))';
+		
+		return [
+			'names' => $names,
+			'longest' => $longest,
+			'claim' => '~' . $before . '(' . $any . ')(?![A-Za-z0-9_-])~i',
+		];
 	}
 	
 	/**
@@ -1174,7 +1259,7 @@ final class Facts
 	 * true, each answer a closure or none, `session` as the host said it;
 	 * null for none given
 	 *
-	 * @return ?array{authed: bool, can: ?Closure, nonce: ?Closure, session: ?bool}
+	 * @return ?array{authed: bool, can: ?Closure, nonce: ?Closure, session: ?bool, staff: ?bool}
 	 */
 	protected static function standingOf(
 		?array $standing,
@@ -1187,8 +1272,13 @@ final class Facts
 		$can = $standing['can'] ?? null;
 		$nonce = $standing['nonce'] ?? null;
 		
-		return ['authed' => ($standing['authed'] ?? false) === true, 'can' => is_callable($can) ? Closure::fromCallable($can) : null,
-			'nonce' => is_callable($nonce) ? Closure::fromCallable($nonce) : null, 'session' => is_bool($standing['session'] ?? null) ? $standing['session'] : null];
+		return [
+			'authed' => ($standing['authed'] ?? false) === true,
+			'can' => is_callable($can) ? Closure::fromCallable($can) : null,
+			'nonce' => is_callable($nonce) ? Closure::fromCallable($nonce) : null,
+			'session' => is_bool($standing['session'] ?? null) ? $standing['session'] : null,
+			'staff' => is_bool($standing['staff'] ?? null) ? $standing['staff'] : null,
+		];
 	}
 	
 	/**
@@ -1239,6 +1329,8 @@ final class Facts
 				session: $standing['session'],
 				who: $this->who,
 				caseless: $this->caseless,
+				roles: $this->roles,
+				staff: $standing['staff'],
 			);
 			$copy->outer = $this->outer;
 			$copy->jsonFor = $this->jsonFor;
@@ -1308,6 +1400,8 @@ final class Facts
 			session: $this->session,
 			who: $this->who,
 			caseless: $this->caseless,
+			roles: $this->roles,
+			staff: $this->staff,
 		);
 		$sub->outer = $this;
 		// a batch's thousand sub-requests spend their request's one budget
@@ -1374,6 +1468,8 @@ final class Facts
 				$this->session,
 				$this->who,
 				$this->caseless,
+				$this->roles,
+				$this->staff,
 			);
 			$copy->outer = $this->outer;
 			$copy->jsonFor = $this->jsonFor;
@@ -1441,6 +1537,8 @@ final class Facts
 				$this->session,
 				$this->who,
 				$this->caseless,
+				$this->roles,
+				$this->staff,
 			);
 			$copy->outer = $this->outer;
 			$copy->root = $this->root ?? $this;
@@ -2017,6 +2115,9 @@ final class Facts
 	 *     the caller the request stands as until its handler signs one in (the constructor's); null where the host tells one caller
 	 * @param ?bool $session whether the host proved the caller by a browser session it checked (Facts::$session)
 	 * @param ?string $who the host's token for the browser session that sent the request (Facts::$who)
+	 * @param ?array<int|string, mixed> $roles the names of the roles that carry an administrator's rights (the
+	 *     constructor's)
+	 * @param ?bool $staff whether the signed-in caller is one of the people who run the site (Facts::$staff)
 	 */
 	public static function fromServer(
 		array $server,
@@ -2040,6 +2141,8 @@ final class Facts
 		?bool $session = null,
 		?string $who = null,
 		bool $caseless = false,
+		?array $roles = null,
+		?bool $staff = null,
 	): self
 	{
 		$uri = is_string($server['REQUEST_URI'] ?? null) ? $server['REQUEST_URI'] : '/';
@@ -2091,6 +2194,8 @@ final class Facts
 			$session,
 			$who,
 			$caseless,
+			$roles,
+			$staff,
 		);
 		$facts->jsonFor = static fn(array $platforms): ?Closure => self::jsonReader(
 			$contentType,
@@ -2957,11 +3062,21 @@ final class Facts
 		return $this->jsonUnread;
 	}
 	
-	/** whether the signed-in user has a capability; null when the host cannot say */
+	/**
+	 * Whether the signed-in user has a capability; null when the host
+	 * cannot say. STAFF is the host's `staff` and never its `can`: a host
+	 * that tells none would answer for a word it does not know, and say no
+	 * for its administrators
+	 */
 	public function can(
 		string $capability,
 	): ?bool
 	{
+		if($capability === self::STAFF)
+		{
+			return $this->staff;
+		}
+		
 		return $this->answer('can:' . $capability, $this->can, $capability);
 	}
 	
@@ -3631,6 +3746,18 @@ final class Ruleset
 	/** `request:` is $_REQUEST's reading: the query's values and the body's; `file:` an upload's name, `file-content:` its bytes */
 	public const TARGET_PREFIXES = ['query', 'body', 'request', 'json', 'cookie', 'header', 'file', 'file-content', 'query-keys', 'body-keys'];
 	
+	/**
+	 * the target that reads every value of a JSON body, at any depth, as
+	 * `json:*` does, JSON_VALUES_READ of them at most — and reads only what
+	 * the kernel holds: a body it did not read whole gives it nothing and
+	 * leaves no condition unanswered, so a rule that blocks by it never
+	 * refuses a body for its size
+	 */
+	public const TARGET_JSON_VALUES = 'json-values';
+	
+	/** the values of one body the json-values target reads at most, in the document's order */
+	public const JSON_VALUES_READ = 4096;
+	
 	/** the decode steps; `json:<dot.path>` is json walked to a path, as the json: target walks a body; a platform module decodes its own (Platform::decodes()) */
 	public const DECODES = ['url', 'base64', 'json'];
 	
@@ -3647,12 +3774,22 @@ final class Ruleset
 	
 	public const TESTS = ['equals', 'in', 'not_in', 'prefix', 'suffix', 'contains', 'regex', 'not_prefix', 'not_suffix', 'not_contains',
 		'not_regex', 'numeric', 'not_numeric', 'exists', 'longer_than', 'greater_than', 'less_than', 'offsite', 'has_quote', 'has_markup',
-		'unsafe_html', 'nonce_invalid'];
+		'unsafe_html', 'nonce_invalid', 'inside', 'cloud_metadata'];
 	
 	/** the tests whose value is a list, and those that take none */
 	public const LIST_TESTS = ['in', 'not_in'];
 	
-	public const BARE_TESTS = ['numeric', 'not_numeric', 'exists', 'offsite', 'has_quote', 'has_markup', 'unsafe_html'];
+	public const BARE_TESTS = [
+		'numeric',
+		'not_numeric',
+		'exists',
+		'offsite',
+		'has_quote',
+		'has_markup',
+		'unsafe_html',
+		'inside',
+		'cloud_metadata',
+	];
 	
 	/** the tests the host answers: unanswered they only observe, and never sit in a group, where one branch would answer for the others */
 	public const HOST_TESTS = ['nonce_invalid', 'unsafe_html'];
@@ -6841,7 +6978,12 @@ final class Kernel
 	/** the methods whose answer a page cache may keep and hand to another caller: no bait below status 400 */
 	public const BAIT_KEPT_METHODS = ['GET', 'HEAD'];
 	
-	public const KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial,limits,hold';
+	/**
+	 * what this kernel can judge, named at every pull; inside: it reads the
+	 * tests `inside` and `cloud_metadata`; json-values: it reads the target
+	 * of that name
+	 */
+	public const KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial,limits,hold,inside,json-values';
 	
 	/**
 	 * the Sec-Fetch-Site of a request a page of this site sent: the only one
@@ -6887,6 +7029,14 @@ final class Kernel
 	 * project's mode says
 	 */
 	public const KIND_CALLER_UNKNOWN = 'caller-unknown';
+	
+	/**
+	 * named by a kernel whose host tells which signed-in callers run the
+	 * site (staffTold()): the door serves it its own guards for every caller
+	 * who is no staff, a member as a visitor (`lacks:staff`); any other
+	 * kernel is served them for callers who are not signed in
+	 */
+	public const KIND_STAFF = 'staff';
 	
 	/**
 	 * the reports of match rules and vpatches one request sends at most
@@ -7036,6 +7186,9 @@ final class Kernel
 	/** whether the host tells who is signed in (callerTold()); null = nothing said */
 	protected ?bool $callerTold = null;
 	
+	/** whether the host tells which signed-in callers run the site (staffTold()) */
+	protected bool $staffTold = false;
+	
 	/** @var array<string, int> when this process last said a store could keep no answer, by its file (pull()) */
 	protected static array $unkeptSaid = [];
 	
@@ -7068,7 +7221,7 @@ final class Kernel
 	 * as Pull::PAIR. Tests\Shield\KernelSync pins it; a pull file that names
 	 * another is never loaded (loadPull())
 	 */
-	public const PAIR = '5c8fcc92f40b24f3569c654b3e902a56eae7d83019b9164c9a4030f61d8ba8e4';
+	public const PAIR = 'a6b53755ae2231e34372990566165ab877e48d5cb1fa6ec345c5cdfb60fddf25';
 	
 	/** how far into the pull file its stamp is looked for (pairChecked()) */
 	protected const PAIR_HEAD = 256;
@@ -7172,15 +7325,35 @@ final class Kernel
 		return $this;
 	}
 	
-	/** what the pull names in X-Shield-Kinds: KINDS, and the caller word when the host said one (callerTold()) */
+	/**
+	 * Whether the host tells which signed-in callers run the site
+	 * (Facts::$staff), named at every pull as KIND_STAFF. A host adapter sets
+	 * it when it is built
+	 */
+	public function staffTold(
+		bool $told,
+	): self
+	{
+		$this->staffTold = $told;
+		
+		return $this;
+	}
+	
+	/**
+	 * What the pull names in X-Shield-Kinds: KINDS, the caller word when the
+	 * host said one (callerTold()), and KIND_STAFF where it tells its staff
+	 * (staffTold())
+	 */
 	public function kinds(): string
 	{
-		return match($this->callerTold)
+		$kinds = match($this->callerTold)
 		{
 			true => self::KINDS . ',' . self::KIND_CALLER,
 			false => self::KINDS . ',' . self::KIND_CALLER_UNKNOWN,
 			null => self::KINDS,
 		};
+		
+		return $this->staffTold ? $kinds . ',' . self::KIND_STAFF : $kinds;
 	}
 	
 	/**
@@ -7328,6 +7501,442 @@ final class Kernel
 	}
 	
 	/**
+	 * what inside() calls an address: the machine itself, the network around it, or a cloud's own service for its
+	 * machines
+	 */
+	public const INSIDE_LOOPBACK = 'loopback';
+	
+	public const INSIDE_NETWORK = 'network';
+	
+	public const INSIDE_METADATA = 'metadata';
+	
+	/** the names a cloud's metadata service answers by */
+	public const METADATA_NAMES = [
+		'metadata',
+		'metadata.google.internal',
+		'metadata.goog',
+		'instance-data',
+		'instance-data.ec2.internal',
+		'metadata.tencentyun.com',
+	];
+	
+	/** the addresses outside 169.254.0.0/16 a cloud's own service answers at: Alibaba's, Oracle's, Azure's */
+	public const METADATA_ADDRESSES = [1684301000, 3221225664, 2822734096];
+	
+	/** the longest host inside() reads: no name is longer */
+	public const INSIDE_HOST_MAX = 255;
+	
+	/** the names that answer the machine's own address, with every name below them */
+	public const LOOPBACK_NAMES = ['localhost', 'localtest.me', 'lvh.me', 'vcap.me'];
+	
+	/** the names that answer the address written into the name below them (10.0.0.1.nip.io, app-10-0-0-1.sslip.io) */
+	public const WRITTEN_NAMES = ['.nip.io', '.sslip.io', '.xip.io'];
+	
+	/** the endings of the names only an inside network answers */
+	public const INSIDE_ENDINGS = [
+		'.local',
+		'.internal',
+		'.localdomain',
+		'.lan',
+		'.home',
+		'.corp',
+		'.intranet',
+		'.svc',
+		'.home.arpa',
+	];
+	
+	/**
+	 * the schemes beside the web's own that a fetch on a server follows to a host (insideUrl()): an app's own
+	 * scheme names none
+	 */
+	public const FETCH_SCHEMES = ['gopher', 'dict', 'ldap', 'ldaps', 'tftp', 'sftp', 'smb', 'telnet'];
+	
+	/** the tests that read the whole of a value whatever their condition names (passesOnce()) */
+	public const WHOLE_TESTS = ['has_markup', 'offsite', 'inside', 'cloud_metadata'];
+	
+	/** the tests that read the request's own host beside the value */
+	public const OWN_HOST_TESTS = ['offsite', 'inside', 'cloud_metadata'];
+	
+	/**
+	 * What kind of inside address a host is, as Facts::hostOf() reads one,
+	 * by its spelling alone: INSIDE_METADATA for a cloud's own service for
+	 * its machines (169.254.0.0/16, METADATA_ADDRESSES, fd00:ec2::/32,
+	 * METADATA_NAMES), INSIDE_LOOPBACK for the machine itself (127.0.0.0/8,
+	 * 0.0.0.0/8, ::1, ::, localhost and the names that answer it),
+	 * INSIDE_NETWORK for the network around it (10/8, 172.16/12,
+	 * 192.168/16, 100.64/10, fe80::/10, fc00::/7, a name of one label, a
+	 * name with one of INSIDE_ENDINGS), '' for any other. An IPv4 address is
+	 * read in every spelling a client takes (address4()), an IPv6 one that
+	 * holds an IPv4 address by that address, a host written with percent
+	 * signs decoded once. No resolver is asked: a public name that answers
+	 * an inside address is none
+	 */
+	public static function inside(
+		string $host,
+	): string
+	{
+		$plain = self::plainHost($host);
+		if($plain === '' || strlen($plain) > self::INSIDE_HOST_MAX)
+		{
+			return '';
+		}
+		if($plain[0] === '[')
+		{
+			$groups = str_ends_with($plain, ']') ? self::address6(substr($plain, 1, -1)) : null;
+			
+			return $groups === null ? '' : self::inside6($groups);
+		}
+		$address = self::address4($plain);
+		if($address !== null)
+		{
+			return self::inside4($address);
+		}
+		// a name: letters, digits, dashes and underscores between single dots, and no number last, which a client
+		// reads as an address
+		$labels = explode('.', $plain);
+		$last = $labels[count($labels) - 1];
+		if(preg_match('~^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$~D', $plain) !== 1
+			|| preg_match('~^(?:[0-9]+|0x[0-9a-f]*)$~D', $last) === 1)
+		{
+			return '';
+		}
+		if(in_array($plain, self::METADATA_NAMES, true))
+		{
+			return self::INSIDE_METADATA;
+		}
+		foreach(self::LOOPBACK_NAMES as $name)
+		{
+			if($plain === $name || str_ends_with($plain, '.' . $name))
+			{
+				return self::INSIDE_LOOPBACK;
+			}
+		}
+		foreach(self::WRITTEN_NAMES as $ending)
+		{
+			if(str_ends_with($plain, $ending))
+			{
+				$named = self::writtenAddress(substr($plain, 0, -strlen($ending)));
+				
+				return $named === null ? '' : self::inside4($named);
+			}
+		}
+		if(count($labels) === 1)
+		{
+			return self::INSIDE_NETWORK;
+		}
+		foreach(self::INSIDE_ENDINGS as $ending)
+		{
+			if(str_ends_with($plain, $ending))
+			{
+				return self::INSIDE_NETWORK;
+			}
+		}
+		
+		return '';
+	}
+	
+	/**
+	 * inside() for an address as a server hands a caller's, an IPv6 one without its brackets; a text that is no
+	 * address is none
+	 */
+	public static function insideAddress(
+		?string $ip,
+	): string
+	{
+		$text = strtolower((string)$ip);
+		if(str_contains($text, ':'))
+		{
+			$groups = self::address6($text);
+			
+			return $groups === null ? '' : self::inside6($groups);
+		}
+		$address = strlen($text) > self::INSIDE_HOST_MAX ? null : self::address4($text);
+		
+		return $address === null ? '' : self::inside4($address);
+	}
+	
+	/**
+	 * a host as a client reads it before it resolves the name: one written with percent signs decoded once,
+	 * lower case
+	 */
+	protected static function plainHost(
+		string $host,
+	): string
+	{
+		return strtolower(str_contains($host, '%') ? rawurldecode($host) : $host);
+	}
+	
+	/**
+	 * An IPv4 address in lower case in any spelling a client takes, as a
+	 * number; null for none: one to four parts between dots, each decimal,
+	 * octal behind a 0 or hexadecimal behind 0x, the last filling the bytes
+	 * the others leave (127.1, 0x7f000001, 017700000001, 2130706433)
+	 */
+	public static function address4(
+		string $text,
+	): ?int
+	{
+		$parts = explode('.', $text);
+		if(count($parts) > 4)
+		{
+			return null;
+		}
+		$numbers = [];
+		foreach($parts as $part)
+		{
+			$number = match(true)
+			{
+				preg_match('~^0x[0-9a-f]{0,8}$~D', $part) === 1 => (int)hexdec(substr($part, 2)),
+				preg_match('~^0[0-7]{0,11}$~D', $part) === 1 => (int)octdec($part),
+				preg_match('~^[1-9][0-9]{0,9}$~D', $part) === 1 => (int)$part,
+				default => null,
+			};
+			if($number === null)
+			{
+				return null;
+			}
+			$numbers[] = $number;
+		}
+		$last = array_pop($numbers);
+		// every part but the last is one byte, and the last fills the bytes left
+		if(($numbers !== [] && max($numbers) > 255) || $last >= 256 ** (4 - count($numbers)))
+		{
+			return null;
+		}
+		$address = $last;
+		foreach($numbers as $at => $number)
+		{
+			$address+= $number * 256 ** (3 - $at);
+		}
+		
+		return $address;
+	}
+	
+	/**
+	 * An IPv6 address in lower case as its eight groups, a zone behind `%`
+	 * left out; null for none. `::` stands for one group or more, and an
+	 * IPv4 address in four decimal parts may end it (::ffff:10.0.0.1)
+	 *
+	 * @return ?list<int>
+	 */
+	public static function address6(
+		string $text,
+	): ?array
+	{
+		$zone = strpos($text, '%');
+		$bare = $zone === false ? $text : substr($text, 0, $zone);
+		if(strlen($bare) < 2 || strlen($bare) > 45 || preg_match('~^[0-9a-f:.]+$~D', $bare) !== 1)
+		{
+			return null;
+		}
+		$halves = explode('::', $bare);
+		if(count($halves) > 2)
+		{
+			return null;
+		}
+		$head = self::groups6($halves[0], count($halves) === 1);
+		$tail = count($halves) === 2 ? self::groups6($halves[1], true) : [];
+		if($head === null || $tail === null)
+		{
+			return null;
+		}
+		if(count($halves) === 1)
+		{
+			return count($head) === 8 ? $head : null;
+		}
+		$gap = 8 - count($head) - count($tail);
+		
+		return $gap < 1 ? null : [...$head, ...array_fill(0, $gap, 0), ...$tail];
+	}
+	
+	/**
+	 * the groups one side of an IPv6 address's `::` holds; $last: the
+	 * address ends here, so an IPv4 address may end it. Null for none
+	 *
+	 * @return ?list<int>
+	 */
+	protected static function groups6(
+		string $half,
+		bool $last,
+	): ?array
+	{
+		if($half === '')
+		{
+			return [];
+		}
+		$pieces = explode(':', $half);
+		$groups = [];
+		foreach($pieces as $at => $piece)
+		{
+			if(preg_match('~^[0-9a-f]{1,4}$~D', $piece) === 1)
+			{
+				$groups[] = (int)hexdec($piece);
+				
+				continue;
+			}
+			$ends = $last && $at === count($pieces) - 1;
+			if($ends === false
+				|| preg_match('~^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$~D', $piece, $four) !== 1)
+			{
+				return null;
+			}
+			$bytes = array_map(intval(...), array_slice($four, 1));
+			if(max($bytes) > 255)
+			{
+				return null;
+			}
+			$groups[] = $bytes[0] * 256 + $bytes[1];
+			$groups[] = $bytes[2] * 256 + $bytes[3];
+		}
+		
+		return $groups;
+	}
+	
+	/** inside() for an IPv4 address as a number */
+	protected static function inside4(
+		int $address,
+	): string
+	{
+		$first = $address >> 24;
+		$second = ($address >> 16) & 255;
+		if(($first === 169 && $second === 254) || in_array($address, self::METADATA_ADDRESSES, true))
+		{
+			return self::INSIDE_METADATA;
+		}
+		if($first === 127 || $first === 0)
+		{
+			return self::INSIDE_LOOPBACK;
+		}
+		$network = $first === 10
+			|| ($first === 172 && $second >= 16 && $second <= 31)
+			|| ($first === 192 && $second === 168)
+			|| ($first === 100 && $second >= 64 && $second <= 127);
+		
+		return $network ? self::INSIDE_NETWORK : '';
+	}
+	
+	/**
+	 * inside() for an IPv6 address as its groups: by the IPv4 address it
+	 * holds where it is one written as IPv6 (::a.b.c.d, which :: and ::1
+	 * are, ::ffff:a.b.c.d, 64:ff9b::a.b.c.d), else by its own range
+	 *
+	 * @param list<int> $groups
+	 */
+	protected static function inside6(
+		array $groups,
+	): string
+	{
+		$zeros = array_sum(array_slice($groups, 0, 5)) === 0;
+		$written = $zeros && ($groups[5] === 0 || $groups[5] === 0xffff);
+		$translated = $groups[0] === 0x64 && $groups[1] === 0xff9b && array_sum(array_slice($groups, 2, 4)) === 0;
+		if($written || $translated)
+		{
+			return self::inside4($groups[6] * 65536 + $groups[7]);
+		}
+		// the address range one cloud keeps for its own services
+		if($groups[0] === 0xfd00 && $groups[1] === 0xec2)
+		{
+			return self::INSIDE_METADATA;
+		}
+		// fe80::/10 a link's own, fc00::/7 a site's own
+		$network = ($groups[0] >= 0xfe80 && $groups[0] <= 0xfebf) || ($groups[0] >= 0xfc00 && $groups[0] <= 0xfdff);
+		
+		return $network ? self::INSIDE_NETWORK : '';
+	}
+	
+	/**
+	 * The IPv4 address a name holds before one of WRITTEN_NAMES, as a
+	 * number; null for none: its last four parts between dots or dashes, or
+	 * eight hexadecimal digits
+	 */
+	protected static function writtenAddress(
+		string $head,
+	): ?int
+	{
+		// four numbers at the end, between dots or between dashes
+		$dotted = '~(?:^|[.-])([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$~D';
+		$dashed = '~(?:^|[.-])([0-9]{1,3})-([0-9]{1,3})-([0-9]{1,3})-([0-9]{1,3})$~D';
+		$parted = preg_match($dotted, $head, $found) === 1 || preg_match($dashed, $head, $found) === 1;
+		if($parted)
+		{
+			$bytes = array_map(intval(...), array_slice($found, 1));
+			
+			return max($bytes) > 255 ? null : $bytes[0] * 16777216 + $bytes[1] * 65536 + $bytes[2] * 256 + $bytes[3];
+		}
+		
+		return preg_match('~(?:^|[.-])([0-9a-f]{8})$~D', $head, $hex) === 1 ? (int)hexdec($hex[1]) : null;
+	}
+	
+	/**
+	 * A host as two spellings of one address compare: an IPv4 address by
+	 * its number, an IPv6 one by its groups, a name as it is, a host
+	 * written with percent signs decoded once
+	 */
+	public static function hostKey(
+		string $host,
+	): string
+	{
+		$plain = self::plainHost($host);
+		if(($plain[0] ?? '') === '[')
+		{
+			$groups = str_ends_with($plain, ']') ? self::address6(substr($plain, 1, -1)) : null;
+			
+			return $groups === null ? $plain : '[' . implode(':', array_map(dechex(...), $groups)) . ']';
+		}
+		$address = strlen($plain) > self::INSIDE_HOST_MAX ? null : self::address4($plain);
+		
+		return $address === null ? $plain : '4:' . $address;
+	}
+	
+	/**
+	 * What kind of inside address (inside()) a value is a URL to, '' for
+	 * none, read as offsite() reads one: a web scheme with or without its
+	 * slashes, one of FETCH_SCHEMES with them, or two slashes alone. The
+	 * request's own host is none
+	 */
+	public static function insideUrl(
+		string $url,
+		string $host,
+	): string
+	{
+		$url = trim(str_replace(["\t", "\n", "\r"], '', $url), "\x00..\x20");
+		$authority = null;
+		if(preg_match('~^([a-zA-Z][a-zA-Z0-9+.\-]*):(.*)$~sD', $url, $scheme) === 1)
+		{
+			$name = strtolower($scheme[1]);
+			$slashed = preg_match('~^[/\\\\]{2}~', $scheme[2]) === 1;
+			$authority = match(true)
+			{
+				in_array($name, self::SPECIAL_SCHEMES, true) => ltrim($scheme[2], '/\\'),
+				// two slashes open the authority and no more: a third begins the path
+				in_array($name, self::FETCH_SCHEMES, true) && $slashed => substr($scheme[2], 2),
+				default => null,
+			};
+		}
+		elseif(preg_match('~^[/\\\\]{2}~', $url) === 1)
+		{
+			$authority = ltrim($url, '/\\');
+		}
+		$found = $authority === null ? '' : self::authorityHost($authority);
+		
+		return $found === '' || $found === $host ? '' : self::inside($found);
+	}
+	
+	/**
+	 * Whether a host a request named is one the inside witness speaks for
+	 * once the site's call to it went out (Armed::reached()): an inside
+	 * address, unless the caller's own address is one too — a caller in the
+	 * network names its neighbours honestly
+	 */
+	public static function insideNamed(
+		string $host,
+		?string $ip,
+	): bool
+	{
+		return self::inside($host) !== '' && self::insideAddress($ip) === '';
+	}
+	
+	/**
 	 * The host a URL names, as authorityHost() reads one: a URL with a web
 	 * scheme, or one that begins with two slashes; '' for anything else
 	 */
@@ -7349,19 +7958,24 @@ final class Kernel
 	 * words, the value itself, the host it names and the seconds it asks a
 	 * database to sleep. Only the first Armed::VALUE_BYTES bytes are read
 	 *
-	 * @return ?array{kinds: list<string>, value: string, host: string, asked: int}
+	 * @param ?array{names: list<string>, longest: int, claim: string} $roles the roles the host told (Facts::rolesOf())
+	 * @return ?array{kinds: list<string>, value: string, host: string, asked: int, role?: string}
 	 */
 	public static function markOf(
 		string $value,
 		string $host,
 		?int &$references = null,
+		?array $roles = null,
 	): ?array
 	{
 		$text = strlen($value) > Armed::VALUE_BYTES ? substr($value, 0, Armed::VALUE_BYTES) : $value;
+		$role = $roles === null ? '' : self::roleClaimed($text, $roles);
 		// most values hold none of the bytes a mark is written with
 		if(strcspn($text, Armed::MARK_BYTES) === strlen($text))
 		{
-			return null;
+			$named = ['kinds' => [Armed::MARK_ROLE], 'value' => $value, 'host' => '', 'asked' => 0, 'role' => $role];
+			
+			return $role === '' ? null : $named;
 		}
 		$kinds = [];
 		if(strpbrk($text, '\'"') !== false && preg_match(Armed::SQL_WORD, $text) === 1)
@@ -7401,8 +8015,47 @@ final class Kernel
 		{
 			$kinds[] = Armed::MARK_HOST;
 		}
+		if($role !== '')
+		{
+			$kinds[] = Armed::MARK_ROLE;
+		}
+		if($kinds === [])
+		{
+			return null;
+		}
+		$mark = ['kinds' => $kinds, 'value' => $value, 'host' => $named, 'asked' => $asked];
 		
-		return $kinds === [] ? null : ['kinds' => $kinds, 'value' => $value, 'host' => $named, 'asked' => $asked];
+		return $role === '' ? $mark : $mark + ['role' => $role];
+	}
+	
+	/**
+	 * The role a value claims, of the roles a host told (Facts::rolesOf()):
+	 * the name the value is, blanks around it passed over, or the one a
+	 * `role… :` or `role… =` inside it is followed by; '' for none. Names
+	 * are read without case, ASCII only
+	 *
+	 * @param array{names: list<string>, longest: int, claim: string} $roles
+	 */
+	public static function roleClaimed(
+		string $text,
+		array $roles,
+	): string
+	{
+		if(strlen($text) <= $roles['longest'] + Armed::ROLE_BLANKS)
+		{
+			$alone = strtolower(trim($text, Facts::HOST_BLANKS));
+			if(in_array($alone, $roles['names'], true))
+			{
+				return $alone;
+			}
+		}
+		// a claim is written with one of the two
+		if(strpbrk($text, ':=') === false || preg_match($roles['claim'], $text, $found) !== 1)
+		{
+			return '';
+		}
+		
+		return strtolower($found[1]);
 	}
 	
 	/**
@@ -7412,10 +8065,11 @@ final class Kernel
 	 * Armed::MARKS_MAX marks at most, Armed::VISITS_MAX elements looked at
 	 * in all, whatever they are, and Armed::REFERENCES_MAX character
 	 * references decoded in all: a request without a mark costs what the
-	 * caps let the pass visit, never what it sends. Refuses and changes
-	 * nothing
+	 * caps let the pass visit, never what it sends. Where the host told its
+	 * administrators' roles (Facts::$roles), a value or a key that names one
+	 * is a mark too. Refuses and changes nothing
 	 *
-	 * @return list<array{param: string, kinds: list<string>, value: string, host: string, asked: int}>
+	 * @return list<array{param: string, kinds: list<string>, value: string, host: string, asked: int, role?: string}>
 	 */
 	public static function marksOf(
 		Facts $facts,
@@ -7437,7 +8091,7 @@ final class Kernel
 		$references = Armed::REFERENCES_MAX;
 		foreach($bags as $bag => $fields)
 		{
-			self::marksIn($bag, $fields, '', 1, $host, $marks, $seen, $visits, $references);
+			self::marksIn($bag, $fields, '', 1, $host, $marks, $seen, $visits, $references, $facts->roles);
 		}
 		
 		return $marks;
@@ -7449,10 +8103,12 @@ final class Kernel
 	 * in the shape a report may carry (Armed::PARAM), else `?`. $visits
 	 * counts every element looked at, in every bag of the request, and
 	 * $references is how many character references the pass may still
-	 * decode (markup())
+	 * decode (markup()). A key that is one of $roles claims the role
+	 * whatever its value, a short one too: `capabilities[administrator]=1`
 	 *
 	 * @param array<int|string, mixed> $fields
 	 * @param list<array<string, mixed>> $marks
+	 * @param ?array{names: list<string>, longest: int, claim: string} $roles
 	 */
 	protected static function marksIn(
 		string $bag,
@@ -7464,6 +8120,7 @@ final class Kernel
 		int &$seen,
 		int &$visits,
 		int &$references,
+		?array $roles = null,
 	): void
 	{
 		foreach($fields as $key => $value)
@@ -7481,17 +8138,35 @@ final class Kernel
 				if($depth < Armed::DEPTH && $value !== [])
 				{
 					$inner = $name === '' ? (string)$key : $name . '.' . $key;
-					self::marksIn($bag, $value, $inner, $depth + 1, $host, $marks, $seen, $visits, $references);
+					self::marksIn($bag, $value, $inner, $depth + 1, $host, $marks, $seen, $visits, $references, $roles);
 				}
 				
 				continue;
 			}
-			if(is_string($value) === false || strlen($value) < Armed::NEEDLE_MIN)
+			$keyed = '';
+			if($roles !== null && strlen((string)$key) <= $roles['longest'])
+			{
+				$lower = strtolower((string)$key);
+				$keyed = in_array($lower, $roles['names'], true) ? $lower : '';
+			}
+			$text = is_string($value) ? $value : '';
+			if(strlen($text) < Armed::NEEDLE_MIN && $keyed === '')
 			{
 				continue;
 			}
 			$seen++;
-			$mark = self::markOf($value, $host, $references);
+			$mark = strlen($text) < Armed::NEEDLE_MIN ? null : self::markOf($text, $host, $references, $roles);
+			// the key's claim beside what the value carries, or alone
+			if($keyed !== '' && isset($mark['role']) === false)
+			{
+				$mark = [
+					'kinds' => [...($mark['kinds'] ?? []), Armed::MARK_ROLE],
+					'value' => $text,
+					'host' => $mark['host'] ?? '',
+					'asked' => $mark['asked'] ?? 0,
+					'role' => $keyed,
+				];
+			}
 			if($mark !== null)
 			{
 				// the name is built for a marked value alone
@@ -7531,8 +8206,9 @@ final class Kernel
 	/**
 	 * The request armed, after it was judged: an Armed for the host's
 	 * witnesses to speak to, or null. Armed is a request that was not
-	 * refused, from a caller the host knows is not signed in, that matched
-	 * a watching rule or carries a mark (marksOf()). Null too where nothing
+	 * refused, from a caller the host knows is not signed in, or is signed
+	 * in and no staff (a member: Facts::$staff false), that matched a
+	 * watching rule or carries a mark (marksOf()). Null too where nothing
 	 * could be reported: no active consent, no reporter, a store that does
 	 * not count. Judges and refuses nothing; never throws
 	 *
@@ -7548,14 +8224,20 @@ final class Kernel
 		try
 		{
 			$silent = $consent->active() === false || $this->report === null || $this->store->hasApcu() === false;
-			if($silent || $facts->callerKnown === false || $facts->authed || $verdict->isBlock())
+			// a signed-in caller the host does not call a member is trusted, as before it told any
+			$trusted = $facts->authed && $facts->staff !== false;
+			if($silent || $facts->callerKnown === false || $trusted || $verdict->isBlock())
 			{
 				return null;
 			}
 			$rules = self::watching($verdict);
 			$marks = self::marksOf($facts);
+			if($rules === [] && $marks === [])
+			{
+				return null;
+			}
 			
-			return $rules === [] && $marks === [] ? null : new Armed($marks, $rules, $started ?? microtime(true));
+			return new Armed($marks, $rules, $started ?? microtime(true), $facts->authed, $facts->ip);
 		}
 		catch(Throwable $e)
 		{
@@ -7706,7 +8388,9 @@ final class Kernel
 			{
 				$this->log('hold: a pattern of the site\'s own failed, nothing is asked: ' . $fault);
 			}
-			$extra = ['why' => $why, 'armed' => $armed->extra()['armed'], 'authed' => false];
+			// who sent it, as a landed report says it: a caller not signed in, or a member
+			$extra = ['why' => $why, 'armed' => $armed->extra()['armed'], 'authed' => $armed->member()]
+				+ ($armed->member() ? ['member' => true] : []);
 			$rules = $extra['armed']['rules'];
 			$question = $own === null ? null : $this->questionOf($armed, $facts, $why, $rules, $now, $own);
 			// not asked: the hold is off here, no marked value may be sent, or a pattern of the site's own failed
@@ -7801,10 +8485,10 @@ final class Kernel
 	{
 		try
 		{
-			$armed = ['rules' => $rules, 'marks' => $armed->asked($own)];
+			$asked = ['rules' => $rules, 'marks' => $armed->asked($own)];
 			$nonce = bin2hex(random_bytes(16));
 			
-			return Hold::question($facts, $why, $armed, $nonce, $now, $own);
+			return Hold::question($facts, $why, $asked, $nonce, $now, $own, $armed->member());
 		}
 		catch(Throwable $e)
 		{
@@ -9614,7 +10298,22 @@ final class Kernel
 		?int $now = null,
 	): Verdict
 	{
-		$verdict = $this->judge($facts, $consent, $now);
+		return $this->settle($this->judge($facts, $consent, $now), $facts, $consent, $now);
+	}
+	
+	/**
+	 * A verdict counted and reported and the request's evidence tallied: what
+	 * handle() does once judge() has spoken. For an adapter that judges a
+	 * request twice (rejudge()) and settles it once, with the verdict that
+	 * stands
+	 */
+	public function settle(
+		Verdict $verdict,
+		Facts $facts,
+		Consent $consent,
+		?int $now = null,
+	): Verdict
+	{
 		if($verdict->isPass() === false)
 		{
 			$this->count($verdict, $now);
@@ -10486,7 +11185,8 @@ final class Kernel
 		$at = strpos($target, ':');
 		if($at === false)
 		{
-			return false;
+			// every value of a body, a password's among them
+			return $target === Ruleset::TARGET_JSON_VALUES;
 		}
 		$name = substr($target, $at + 1);
 		
@@ -11165,7 +11865,10 @@ final class Kernel
 		return array_merge(...$ranked);
 	}
 	
-	/** whether a vpatch reads a wildcard: a target or a decode step naming `*`, or a bracket left empty (`a[]`) */
+	/**
+	 * whether a vpatch reads a wildcard: a target or a decode step naming `*`, a bracket left empty (`a[]`), or
+	 * every value of a JSON body
+	 */
 	public static function walksWildcard(
 		array $rule,
 	): bool
@@ -11177,7 +11880,8 @@ final class Kernel
 				$steps = is_array($member['decode'] ?? null) ? $member['decode'] : [];
 				foreach([$member['target'] ?? '', ...$steps] as $name)
 				{
-					if(is_string($name) && (str_contains($name, '*') || str_contains($name, '[]')))
+					$every = $name === Ruleset::TARGET_JSON_VALUES;
+					if(is_string($name) && (str_contains($name, '*') || str_contains($name, '[]') || $every))
 					{
 						return true;
 					}
@@ -11801,7 +12505,7 @@ final class Kernel
 		// a path reading beyond the URI decoded whole reads a long value within a regex budget of its own (Facts::spendRegex()):
 		// a regex test alone reads it
 		$first = $regex && $target === 'path' ? $facts->cutPaths() : null;
-		$host = $test === 'offsite' ? $facts->host() : '';
+		$host = in_array($test, self::OWN_HOST_TESTS, true) ? $facts->host() : '';
 		foreach($values as $value)
 		{
 			if($steps === [])
@@ -12040,6 +12744,11 @@ final class Kernel
 		if($target === 'path')
 		{
 			return self::pathValues($facts, true);
+		}
+		if($target === Ruleset::TARGET_JSON_VALUES)
+		{
+			// walked once a request, whichever rules name it
+			return $facts->kept('jsonValues', static fn(): array => self::jsonValues($facts));
 		}
 		$platform = Ruleset::targetOf($target, $facts->platforms);
 		if($platform !== null)
@@ -12623,6 +13332,33 @@ final class Kernel
 	}
 	
 	/**
+	 * The json-values target's values (Ruleset::TARGET_JSON_VALUES): every
+	 * scalar of the JSON body as the json: target reads one, in the
+	 * document's order, Ruleset::JSON_VALUES_READ at most; a document that
+	 * is one string is that string. A body the kernel did not read whole
+	 * has no document (Facts::json()), so it gives none
+	 *
+	 * @return list<string>
+	 */
+	public static function jsonValues(
+		Facts $facts,
+	): array
+	{
+		$json = $facts->json();
+		if(is_string($json))
+		{
+			return [$json];
+		}
+		$values = [];
+		if(is_array($json))
+		{
+			self::leavesUpTo($json, $values, Ruleset::JSON_VALUES_READ);
+		}
+		
+		return $values;
+	}
+	
+	/**
 	 * A json: target's values, walked once a request whichever rules name
 	 * it: a document within Facts::JSON_CAP is walked whole
 	 *
@@ -13023,8 +13759,8 @@ final class Kernel
 	
 	/**
 	 * passes(), where a test reads the whole of a long value whatever its
-	 * condition names (`has_markup`, `offsite`): answered once per request
-	 * for a value past Facts::REGEX_SUBJECT_CAP, however many rules ask
+	 * condition names (WHOLE_TESTS): answered once per request for a value
+	 * past Facts::REGEX_SUBJECT_CAP, however many rules ask
 	 */
 	protected static function passesOnce(
 		string $test,
@@ -13034,11 +13770,11 @@ final class Kernel
 		Facts $facts,
 	): bool
 	{
-		if(($test !== 'has_markup' && $test !== 'offsite') || strlen($value) <= Facts::REGEX_SUBJECT_CAP)
+		if(in_array($test, self::WHOLE_TESTS, true) === false || strlen($value) <= Facts::REGEX_SUBJECT_CAP)
 		{
 			return self::passes($test, $value, $condition, $host);
 		}
-		$key = $test . ':' . ($test === 'offsite' ? $host : '') . ':' . strlen($value) . ':' . hash('xxh3', $value);
+		$key = $test . ':' . ($test === 'has_markup' ? '' : $host) . ':' . strlen($value) . ':' . hash('xxh3', $value);
 		
 		return $facts->keptShared($key, static fn(): bool => self::passes($test, $value, $condition, $host));
 	}
@@ -13085,6 +13821,12 @@ final class Kernel
 			'has_markup' => self::markup($value),
 			// the value as given, or once percent-decoded, as an app that decodes it again would follow it
 			'offsite' => self::offsite($value, $host) || self::offsite(rawurldecode($value), $host),
+			// any inside address for a rule aimed at one parameter; a cloud's own service alone for a rule that
+			// reads them all, as a sign-in's return address or the page a visitor came from honestly names the
+			// machine itself or a network's own host
+			'inside' => self::insideUrl($value, $host) !== '' || self::insideUrl(rawurldecode($value), $host) !== '',
+			'cloud_metadata' => self::insideUrl($value, $host) === self::INSIDE_METADATA
+				|| self::insideUrl(rawurldecode($value), $host) === self::INSIDE_METADATA,
 			default => false,
 		};
 	}
@@ -14827,8 +15569,11 @@ final class Armed
 	
 	public const TIME = 'time';
 	
+	/** the site's call to an address inside its own network, which the request named, went out (reached()) */
+	public const INSIDE = 'inside';
+	
 	/** the witnesses, in the order a report names them */
-	public const WITNESSES = [self::DATABASE, self::FETCH, self::USERS, self::CONTENT, self::TIME];
+	public const WITNESSES = [self::DATABASE, self::FETCH, self::USERS, self::CONTENT, self::TIME, self::INSIDE];
 	
 	public const MARK_SQL = 'sql';
 	
@@ -14843,6 +15588,15 @@ final class Armed
 	public const MARK_MARKUP = 'markup';
 	
 	public const MARK_HOST = 'host';
+	
+	/**
+	 * a role with an administrator's rights, named by a value or a key (Kernel::roleClaimed()); the mark carries
+	 * the name as `role`
+	 */
+	public const MARK_ROLE = 'role';
+	
+	/** the blanks around a role's name that a value which is the name alone may hold */
+	public const ROLE_BLANKS = 8;
 	
 	/** what the users witness may say */
 	public const ADMIN_CREATED = 'admin_created';
@@ -15010,13 +15764,22 @@ final class Armed
 	 *     Kernel::marksOf()
 	 * @param list<int> $rules the watching rules the request matched
 	 * @param float $started when the request began, in seconds
+	 * @param bool $member true for a signed-in caller who is no staff
 	 */
 	public function __construct(
 		protected array $marks,
 		protected array $rules,
 		protected float $started,
+		protected bool $member = false,
+		protected string $ip = '',
 	)
 	{
+	}
+	
+	/** whether a signed-in member sent the request, no visitor */
+	public function member(): bool
+	{
+		return $this->member;
 	}
 	
 	/** whether a mark of one of these kinds was carried */
@@ -15047,7 +15810,7 @@ final class Armed
 		return match($witness)
 		{
 			self::DATABASE => $this->carries(self::MARK_SQL),
-			self::FETCH => $this->carries(self::MARK_HOST),
+			self::FETCH, self::INSIDE => $this->carries(self::MARK_HOST),
 			self::USERS => true,
 			self::CONTENT => $this->carries(...self::CONTENT_MARKS),
 			self::TIME => $this->carries(self::MARK_SLEEP),
@@ -15152,19 +15915,54 @@ final class Armed
 		return $in === '' || ($in === $sql[$at] && ($sql[$at + 1] ?? '') !== $in);
 	}
 	
-	/** the fetch witness: a URL the site asks for. It speaks where its host is one the request itself named */
+	/**
+	 * The fetch witness: a URL the site asks for. It speaks where its host
+	 * is one the request itself named, in any spelling of the same address
+	 * (Kernel::hostKey()). Whether it spoke
+	 */
 	public function fetched(
 		string $url,
-	): void
+	): bool
+	{
+		return $this->called($url, self::FETCH);
+	}
+	
+	/**
+	 * The inside witness: a URL the site asked for and its call went out —
+	 * an answer came, or the request was sent on a connection. It speaks
+	 * where the URL's host is one the request itself named and an address
+	 * inside the site's own network (Kernel::insideNamed()); a call the
+	 * site, its client or its own check refused never went out, so a host
+	 * says this only where it knows. Whether it spoke
+	 */
+	public function reached(
+		string $url,
+	): bool
+	{
+		return Kernel::insideNamed(Kernel::urlHost($url), $this->ip) && $this->called($url, self::INSIDE);
+	}
+	
+	/** $witness speaks for every mark whose host a URL names, in any spelling of the same address; whether one did */
+	protected function called(
+		string $url,
+		string $witness,
+	): bool
 	{
 		$host = Kernel::urlHost($url);
+		$key = $host === '' ? '' : Kernel::hostKey($host);
+		$spoke = false;
 		foreach($this->marks as $mark)
 		{
-			if($host !== '' && $mark['host'] === $host)
+			$named = (string)($mark['host'] ?? '');
+			if($host === '' || $named === '' || ($named !== $host && Kernel::hostKey($named) !== $key))
 			{
-				$this->say(self::FETCH, $mark['param']);
+				continue;
 			}
+			$this->say($witness, $mark['param']);
+			$spoke = true;
 		}
+		
+		return $spoke;
 	}
 	
 	/** the users witness: what the site changed of its users or its sign-up while it served this request */
@@ -15270,7 +16068,7 @@ final class Armed
 	 * credential's (Hold::withheld())
 	 *
 	 * @param array{names: list<string>, texts: list<string>} $own the site's own patterns (Hold::own())
-	 * @return list<array{param: string, kinds: list<string>, value?: string}>
+	 * @return list<array{param: string, kinds: list<string>, role?: string, value?: string}>
 	 */
 	public function asked(
 		array $own = Hold::OWN_NONE,
@@ -15282,6 +16080,7 @@ final class Armed
 			$name = substr($mark['param'], (int)strpos($mark['param'], ':') + 1);
 			$shown = $name !== '?' && Hold::withheld($name, $own['names']) === false;
 			$marks[] = ['param' => $mark['param'], 'kinds' => $mark['kinds']]
+				+ (isset($mark['role']) ? ['role' => $mark['role']] : [])
 				+ ($shown ? ['value' => Hold::valued($mark['value'], $own['texts'])] : []);
 		}
 		
@@ -15338,7 +16137,7 @@ final class Armed
 	): string
 	{
 		$said = $this->signs[$witness] ?? [];
-		$names = $witness === self::DATABASE || $witness === self::FETCH;
+		$names = in_array($witness, [self::DATABASE, self::FETCH, self::INSIDE], true);
 		$params = $names ? [] : array_column($this->marks, 'param');
 		$words = $witness === self::TIME ? [] : $said;
 		
@@ -15347,11 +16146,13 @@ final class Armed
 	
 	/**
 	 * What the report says beside its message: the witnesses and their
-	 * signs, the rules and the marks that armed the request, and that the
-	 * caller was not signed in. A parameter's name and closed words only:
-	 * no value, no statement, no answer
+	 * signs, the rules and the marks that armed the request, and who sent
+	 * it: a caller not signed in, or a signed-in member (`member`). A
+	 * parameter's name and closed words only — a role's name is the host's
+	 * own word — no value, no statement, no answer
 	 *
-	 * @return array{witnesses: list<string>, signs: array<string, mixed>, armed: array<string, list>, authed: bool}
+	 * @return array{witnesses: list<string>, signs: array<string, mixed>, armed: array<string, list>, authed: bool,
+	 *     member?: true}
 	 */
 	public function extra(): array
 	{
@@ -15363,15 +16164,18 @@ final class Armed
 		$marks = [];
 		foreach($this->marks as $mark)
 		{
-			$marks[] = ['param' => $mark['param'], 'kinds' => $mark['kinds']];
+			// a role's name is the host's own word (Facts::$roles), never the request's
+			$marks[] = ['param' => $mark['param'], 'kinds' => $mark['kinds']]
+				+ (isset($mark['role']) ? ['role' => $mark['role']] : []);
 		}
 		
+		// an older codesafe takes no report of a signed-in caller: a member's is none to it
 		return [
 			'witnesses' => $this->witnesses(),
 			'signs' => $signs,
 			'armed' => ['rules' => $this->rules, 'marks' => $marks],
-			'authed' => false,
-		];
+			'authed' => $this->member,
+		] + ($this->member ? ['member' => true] : []);
 	}
 }
 
@@ -16126,11 +16930,13 @@ final class Hold
 	 * leaves it, the address and the user agent, why it is held and what
 	 * armed it, each marked value as Armed::asked() gives it, every text as
 	 * text() reads it, the URI without what the site's own patterns take
-	 * out ($own, own()). Null where it cannot be written; throws where one
-	 * of those patterns does not run
+	 * out ($own, own()), and `member` where a signed-in caller who is no
+	 * staff sent it (Armed::member()). Null where it cannot be written;
+	 * throws where one of those patterns does not run
 	 *
 	 * @param list<string> $why
-	 * @param array{rules: list<int>, marks: list<array{param: string, kinds: list<string>, value?: string}>} $armed
+	 * @param array{rules: list<int>, marks: list<array{param: string, kinds: list<string>, role?: string,
+	 *     value?: string}>} $armed
 	 */
 	public static function question(
 		Facts $facts,
@@ -16139,6 +16945,7 @@ final class Hold
 		string $nonce,
 		int $now,
 		array $own = self::OWN_NONE,
+		bool $member = false,
 	): ?string
 	{
 		$body = json_encode([
@@ -16151,7 +16958,7 @@ final class Hold
 			'ua' => self::text(substr($facts->ua, 0, self::UA_MAX)),
 			'why' => $why,
 			'armed' => $armed,
-		], self::JSON);
+		] + ($member ? ['member' => true] : []), self::JSON);
 		
 		return is_string($body) ? $body : null;
 	}
