@@ -41,14 +41,18 @@ use function stripos;
  * are on unless set to no (see the Service). Who is signed in is read when
  * it runs (authed()): after the plugin that sets the app's user; what that
  * user may do only where the app answers can(), and whether a browser
- * session proved them only where it answers session(). A door the app
- * answers observes() for is judged and counted, never refused and never
- * held. On the way out an
+ * session proved them only where it answers session(). Whether that user
+ * is one of the people who run the app is asked of staff(), where
+ * `codesafe.shield.staff` says the app answers it: a signed-in user it
+ * answers false for only has an account (a member), and their request is
+ * judged, armed and held as that of a caller who is not signed in. A door
+ * the app answers observes() for is judged and counted, never refused and
+ * never held. On the way out an
  * answer carries codesafe's decoy path in a header (baited()) for a caller
  * the app says is not signed in: the caller's own where no cache keeps
  * the answer, the one every reader gets on a GET's error. A request of
- * such a caller that carries an attack's marks is armed, and what the app
- * then did with it is reported once (witnessed()).
+ * such a caller, or of a member, that carries an attack's marks is armed,
+ * and what the app then did with it is reported once (witnessed()).
  * Inert on the CLI and whenever the Service says it is not enabled; fails
  * open on anything thrown — the shield may never be why a page does not
  * load.
@@ -133,8 +137,9 @@ class Shield extends Plugin
 		}
 		$this->shield = $shield;
 		$this->passed = $facts;
-		// an app that cannot say who is signed in has no request of no one
-		if($this->authed() === false)
+		// an app that cannot say who is signed in has no request of no one; a signed-in caller's request the kernel
+		// arms only where the app calls them a member (Kernel::arm())
+		if($this->authed() !== null)
 		{
 			$began = $_SERVER['REQUEST_TIME_FLOAT'] ?? null;
 			$this->armed = $shield->arm($facts, $verdict, is_numeric($began) ? (float)$began : null);
@@ -301,14 +306,16 @@ class Shield extends Plugin
 	}
 	
 	/**
-	 * the request as the kernel reads it, signed in as authed() says, with what that user may do as can() says and
-	 * proved by a browser session as session() says
+	 * the request as the kernel reads it, signed in as authed() says, with what that user may do as can() says,
+	 * proved by a browser session as session() says, and sent by one of the app's staff as runs() says
 	 */
 	protected function facts(
 		Service $shield,
 	): Facts
 	{
-		return $shield->facts($this->app, $this->authed(), $this->can(...), $this->session());
+		$authed = $this->authed();
+		
+		return $shield->facts($this->app, $authed, $this->can(...), $this->session(), $this->runs($shield, $authed));
 	}
 	
 	/**
@@ -354,6 +361,46 @@ class Shield extends Plugin
 	protected function session(): ?bool
 	{
 		return null;
+	}
+	
+	/**
+	 * Whether the signed-in user is one of the people who run the app — an
+	 * editor, an administrator — and not someone who only has an account:
+	 * false names a member, whose request is judged, armed and held as that
+	 * of a caller who is not signed in, and which a rule for everybody but
+	 * staff refuses. null when the app cannot say, which leaves the user
+	 * trusted. Asked only of a signed-in request, and only where
+	 * `codesafe.shield.staff: yes` says the app answers it (runs()). An app
+	 * answers it in its own Plugins\Codesafe\Shield, beside authed()
+	 */
+	protected function staff(): ?bool
+	{
+		return null;
+	}
+	
+	/**
+	 * staff()'s answer for the kernel: asked only of a request the app says
+	 * is signed in, and only where the config says the app tells its staff
+	 * (Service::staffTold()), which the pull then names too. An answer that
+	 * throws is none: the request is still judged, and its user trusted
+	 */
+	protected function runs(
+		Service $shield,
+		?bool $authed,
+	): ?bool
+	{
+		if($authed !== true || $shield->staffTold() === false)
+		{
+			return null;
+		}
+		try
+		{
+			return $this->staff();
+		}
+		catch(Throwable)
+		{
+			return null;
+		}
 	}
 	
 	/** the Shield for this request: it reports through the Sender and reduces a question by the Logger's patterns */

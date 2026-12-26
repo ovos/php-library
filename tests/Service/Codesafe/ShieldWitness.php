@@ -193,6 +193,109 @@ class ShieldWitness extends Test
 	}
 	
 	/**
+	 * RULE: where the config says the app tells its staff, a signed-in user
+	 * its staff() answers false for is watched as a caller who is not signed
+	 * in: the request is armed, the way out reports it once and says a
+	 * member sent it, and with the hold on codesafe's refusal ends it before
+	 * the action. A user staff() answers true for, one it has no answer for,
+	 * and the same member where the config does not say the app tells its
+	 * staff are not watched. Falsify: arm only a request that is not signed
+	 * in — an account anybody may register is never watched or held in an
+	 * app that tells its staff.
+	 */
+	public function aMemberIsWatchedAndHeldAsACallerWhoIsNotSignedIn(): bool
+	{
+		$passwd = new Html('root:x:0:0:root:/root:/bin/bash');
+		$get = ['f' => '../../etc/passwd'];
+		$told = ['staff' => true];
+		// a person of the staff, a user without an answer, and a member where the config does not say so
+		$this->served($get, $passwd, true, staff: true, shield: $told);
+		$this->served($get, $passwd, true, staff: null, shield: $told);
+		$this->served($get, $passwd, true, staff: false);
+		$before = $this->reports;
+		$this->served($get, $passwd, true, staff: false, shield: $told);
+		$landed = $this->reports;
+		// the hold: codesafe's signed refusal of the member's request
+		$this->reports = [];
+		$this->holds = [];
+		$ask = static function(string $url, array $headers, string $body): array
+		{
+			$sig = Hold::sign(Hold::key('test-key'), $body, 'refuse');
+			
+			return ['status' => 200, 'body' => (string)json_encode(['verdict' => 'refuse', 'sig' => $sig])];
+		};
+		$query = ['id' => self::SQL, 'f' => '../../etc/passwd'];
+		[, , $refusal] = $this->served(
+			$query,
+			$passwd,
+			true,
+			limits: ['hold' => true],
+			ask: $ask,
+			staff: false,
+			shield: $told,
+		);
+		
+		return $before === []
+			&& count($landed) === 1 && $landed[0][0] === 'shield_landed'
+			&& ($landed[0][2]['member'] ?? null) === true && $landed[0][2]['authed'] === true
+			&& $refusal?->getHttpCode() === 403
+			&& ($refusal->getHeaders()[Plugin::HEADER_RULE]['value'] ?? null) === '0'
+			&& array_column(array_column($this->holds, 2), 'state') === ['refused']
+			&& ($this->holds[0][2]['member'] ?? null) === true
+			&& $this->reports === [];
+	}
+	
+	/**
+	 * RULE: a request that asks for one of the roles the config names as an
+	 * administrator's is armed with the mark `role`, which says the role by
+	 * the config's name in lower case; where the config names no roles the
+	 * same request carries no mark and is not armed. Falsify: leave the
+	 * config's roles out of the request's Facts — a sign-up that asks for an
+	 * administrator's role is watched no closer than any other.
+	 */
+	public function aRequestThatAsksForAnAdministratorsRoleIsArmed(): bool
+	{
+		// a visitor's sign-up that names a role, through the service's own Facts: the marks it is armed with
+		$marks = function(array $shield): ?array
+		{
+			$subject = $this->subject($shield + ['detect' => true], 'install-witness-' . uniqid());
+			$saved = [$_SERVER, $_GET, $_POST];
+			$server = [
+				'REQUEST_METHOD' => 'POST',
+				'REQUEST_URI' => '/signup',
+				'HTTP_HOST' => 'site.test',
+				'HTTP_USER_AGENT' => 'Mozilla/5.0',
+				'REMOTE_ADDR' => '203.0.113.9',
+			];
+			$_SERVER = $server + $_SERVER;
+			$_GET = [];
+			$_POST = ['name' => 'someone', 'role' => 'ADMIN'];
+			try
+			{
+				$facts = $subject->facts(null, false);
+				$armed = $subject->arm($facts, Verdict::pass('none'));
+				$marks = $armed?->extra()['armed']['marks'];
+				// the request is armed no longer: the next test's witness() starts from none
+				if($armed !== null)
+				{
+					$subject->landed($armed, $facts);
+				}
+			}
+			finally
+			{
+				[$_SERVER, $_GET, $_POST] = $saved;
+			}
+			
+			return $marks;
+		};
+		$named = $marks(['roles' => ['Admin', 'owner']]);
+		
+		return $named !== null && count($named) === 1
+			&& in_array('role', $named[0]['kinds'], true) && ($named[0]['role'] ?? null) === 'admin'
+			&& $marks([]) === null;
+	}
+	
+	/**
 	 * RULE: the content witness reads an HTML response's own text: markup
 	 * the request sent counts as come back only where the response goes out
 	 * as HTML, and a response of another class is not read at all. The time
@@ -296,9 +399,11 @@ class ShieldWitness extends Test
 		?float $began = null,
 		array $limits = [],
 		?callable $ask = null,
+		?bool $staff = null,
+		array $shield = [],
 	): array
 	{
-		$subject = $this->subject(['detect' => true, 'enforce' => true], 'install-witness-' . uniqid(), $ask);
+		$subject = $this->subject($shield + ['detect' => true, 'enforce' => true], 'install-witness-' . uniqid(), $ask);
 		$blocking = ['id' => 5, 'origin' => 'manual', 'finding' => '', 'cve' => '', 'field' => 'uri',
 			'op' => 'contains', 'value' => '/evil',
 			'ci' => true, 'mode' => Ruleset::MODE_PROVEN, 'expires_at' => null];
@@ -315,12 +420,20 @@ class ShieldWitness extends Test
 		{
 			public ?bool $answer = null;
 			
+			public ?bool $runs = null;
+			
 			protected function authed(): ?bool
 			{
 				return $this->answer;
 			}
+			
+			protected function staff(): ?bool
+			{
+				return $this->runs;
+			}
 		};
 		$plugin->answer = $authed;
+		$plugin->runs = $staff;
 		$saved = [$_SERVER, $_GET, $_POST];
 		$server = [
 			'REQUEST_METHOD' => 'POST',

@@ -758,6 +758,99 @@ class Shield extends Test
 	}
 	
 	/**
+	 * RULE: `codesafe.shield.staff: yes` says the app tells which signed-in
+	 * users run it, and the pull names `staff` after the kernel's kinds and
+	 * the caller word; no, absent or any other value names nothing. The word
+	 * is the config's: a service no plugin was built around, as the Sender's
+	 * shutdown pull builds one, names it. Falsify: build the kernel without
+	 * the word — codesafe serves a rule for everybody but staff for callers
+	 * who are not signed in, and a member of an app that tells its staff
+	 * passes every payload guard.
+	 */
+	public function theConfigSaysWhetherTheAppTellsItsStaff(): bool
+	{
+		$kinds = function(array $shield): array
+		{
+			$sent = [];
+			$subject = new Subject($this->config($shield + ['detect' => true]), 'install-staff-' . uniqid(),
+				static function(string $url, array $headers) use (&$sent): array
+				{
+					$sent = $headers;
+					
+					return ['status' => 0, 'headers' => [], 'body' => ''];
+				});
+			$this->paths[] = $subject->file();
+			$subject->pull();
+			foreach($sent as $line)
+			{
+				if(str_starts_with((string)$line, Kernel::HEADER_KINDS . ': '))
+				{
+					return [$subject->staffTold(), substr((string)$line, strlen(Kernel::HEADER_KINDS) + 2)];
+				}
+			}
+			
+			return [$subject->staffTold(), ''];
+		};
+		$both = Kernel::KINDS . ',' . Kernel::KIND_CALLER . ',' . Kernel::KIND_STAFF;
+		
+		return $kinds(['staff' => true]) === [true, Kernel::KINDS . ',' . Kernel::KIND_STAFF]
+			&& $kinds(['authed' => true, 'staff' => true]) === [true, $both]
+			&& $kinds(['authed' => true]) === [false, Kernel::KINDS . ',' . Kernel::KIND_CALLER]
+			&& $kinds(['staff' => false]) === [false, Kernel::KINDS]
+			&& $kinds([]) === [false, Kernel::KINDS]
+			&& $kinds(['staff' => 'yes']) === [false, Kernel::KINDS];
+	}
+	
+	/**
+	 * RULE: the roles `codesafe.shield.roles` names reach the kernel with
+	 * every request, a list or a comma list, and the kernel keeps what is a
+	 * role's name, in lower case and each once; none where the config names
+	 * none, or nothing that is a name. Falsify: build the Facts without the
+	 * config's roles — a request that asks for `admin` is watched no closer
+	 * than any other.
+	 */
+	public function theConfigsRolesReachTheKernel(): bool
+	{
+		// the roles as the service reads them off the config, and as the kernel keeps them of a request
+		$roles = function(array $shield): array
+		{
+			$subject = $this->subject($shield + ['detect' => true], 'install-roles-' . uniqid());
+			
+			return [$subject->roles(), $subject->facts(null, false)->roles['names'] ?? null];
+		};
+		$saved = [$_SERVER, $_GET, $_POST];
+		$server = [
+			'REQUEST_METHOD' => 'GET',
+			'REQUEST_URI' => '/',
+			'HTTP_USER_AGENT' => 'Mozilla/5.0',
+			'REMOTE_ADDR' => '203.0.113.9',
+		];
+		$_SERVER = $server + $_SERVER;
+		$_GET = [];
+		$_POST = [];
+		try
+		{
+			$listed = $roles(['roles' => ['Admin', 'owner']]);
+			$object = $roles(['roles' => new ArrayObject(['Admin', 'owner'])]);
+			$comma = $roles(['roles' => ' Admin , owner,admin,']);
+			$absent = $roles([]);
+			$empty = $roles(['roles' => []]);
+			$noNames = $roles(['roles' => [7, 'x', '', null]]);
+		}
+		finally
+		{
+			[$_SERVER, $_GET, $_POST] = $saved;
+		}
+		
+		return $listed === [['Admin', 'owner'], ['admin', 'owner']]
+			&& $object === $listed
+			&& $comma === [['Admin', 'owner', 'admin'], ['admin', 'owner']]
+			&& $absent === [null, null]
+			&& $empty === [null, null]
+			&& $noNames === [['x'], null];
+	}
+	
+	/**
 	 * RULE: the service hands codesafe's decoy only while the shield is on:
 	 * the path for the app's robots answer is the kernel's for the project's
 	 * key, the same for every reader, and a caller's path holds it and this
@@ -950,6 +1043,198 @@ class Shield extends Test
 		}
 		
 		return $signedIn === true && $signedOut === false && $unknown === false && $service === [true, false, false];
+	}
+	
+	/**
+	 * RULE: the plugin hands the kernel the app's answer of whether the
+	 * signed-in user is one of the people who run the app (staff()): true,
+	 * false or none as given, asked only of a request the app says is signed
+	 * in and only where `codesafe.shield.staff` is yes. A staff() that
+	 * throws is no answer, and the request is read all the same. The service
+	 * hands on what it is given by the same two conditions. Falsify: hand
+	 * the answer on without the config's word — the kernel knows a member
+	 * its pull never told codesafe it can tell, and judges them by rules
+	 * served for callers who are not signed in; or ask staff() of a request
+	 * that is not signed in — an app's staff() that reads its user fails
+	 * there.
+	 */
+	public function thePluginsAnswerOfWhoRunsTheAppReachesTheKernel(): bool
+	{
+		$told = $this->subject(['detect' => true, 'staff' => true], 'install-staff-' . uniqid());
+		$untold = $this->subject(['detect' => true], 'install-staff-' . uniqid());
+		// the plugin as an app builds it: signed in as $authed says, its staff() answering $runs or throwing
+		$plugin = static function(?bool $authed, ?bool $runs, bool $throws = false): Plugin
+		{
+			$plugin = new class extends Plugin
+			{
+				public ?bool $authed = null;
+				
+				public ?bool $runs = null;
+				
+				public bool $throws = false;
+				
+				public int $asked = 0;
+				
+				protected function authed(): ?bool
+				{
+					return $this->authed;
+				}
+				
+				protected function staff(): ?bool
+				{
+					$this->asked++;
+					if($this->throws)
+					{
+						throw new RuntimeException('no user');
+					}
+					
+					return $this->runs;
+				}
+			};
+			$plugin->authed = $authed;
+			$plugin->runs = $runs;
+			$plugin->throws = $throws;
+			
+			return $plugin;
+		};
+		// what the kernel reads of a plugin's request over $subject, and how often its staff() was asked
+		$read = function(Plugin $plugin, Subject $subject): array
+		{
+			$facts = (fn(): Facts => $this->facts($subject))->call($plugin);
+			
+			return [$facts->authed, $facts->staff, $plugin->asked];
+		};
+		$saved = [$_SERVER, $_GET, $_POST];
+		$server = [
+			'REQUEST_METHOD' => 'GET',
+			'REQUEST_URI' => '/',
+			'HTTP_USER_AGENT' => 'Mozilla/5.0',
+			'REMOTE_ADDR' => '203.0.113.9',
+		];
+		$_SERVER = $server + $_SERVER;
+		$_GET = [];
+		$_POST = [];
+		try
+		{
+			$member = $read($plugin(true, false), $told);
+			$staff = $read($plugin(true, true), $told);
+			$unsaid = $read($plugin(true, null), $told);
+			$visitor = $read($plugin(false, false), $told);
+			$unknown = $read($plugin(null, false), $told);
+			$thrown = $read($plugin(true, false, true), $told);
+			$unasked = $read($plugin(true, false), $untold);
+			$service = [
+				$told->facts(null, true, null, null, false)->staff,
+				$told->facts(null, true, null, null, true)->staff,
+				$told->facts(null, true)->staff,
+				$told->facts(null, false, null, null, false)->staff,
+				$told->facts(null, null, null, null, false)->staff,
+				$untold->facts(null, true, null, null, false)->staff,
+			];
+		}
+		finally
+		{
+			[$_SERVER, $_GET, $_POST] = $saved;
+		}
+		
+		return $member === [true, false, 1]
+			&& $staff === [true, true, 1]
+			&& $unsaid === [true, null, 1]
+			&& $visitor === [false, null, 0]
+			&& $unknown === [false, null, 0]
+			&& $thrown === [true, null, 1]
+			&& $unasked === [true, null, 0]
+			&& $service === [false, true, null, null, null, null];
+	}
+	
+	/**
+	 * RULE: with `codesafe.shield.staff: yes` a blocking rule for everybody
+	 * but staff (`who: lacks:staff`) refuses a caller who is not signed in
+	 * and a signed-in user the app's staff() answers false for, each
+	 * reported as a block, and lets a user it answers true for pass with
+	 * nothing reported. A signed-in user it has no answer for is observed,
+	 * never refused, and so is the same member where the config does not
+	 * say the app tells its staff: there codesafe serves the rule for
+	 * callers who are not signed in. Falsify: read no answer as a member —
+	 * an app whose staff() cannot say refuses its own administrators.
+	 */
+	public function aRuleForEverybodyButStaffRefusesAMemberAndLetsStaffPass(): bool
+	{
+		$rule = [
+			'id' => 21,
+			'kind' => 'vpatch',
+			'origin' => 'finding',
+			'finding' => '',
+			'cve' => '',
+			'mode' => Ruleset::MODE_PROVEN,
+			'expires_at' => null,
+			'who' => 'lacks:staff',
+			'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_settings']],
+		];
+		$payload = [
+			'contract' => Ruleset::CONTRACT,
+			'dialect' => Ruleset::DIALECT,
+			'project' => 'p',
+			'rules' => [$rule],
+		];
+		// one request to the patched action through the plugin, on a store of its own: the refusal's status and
+		// the rule it names (null for none), and the kinds reported
+		$sent = function(?bool $authed, ?bool $runs, array $shield = ['staff' => true]) use ($payload): array
+		{
+			$this->reports = [];
+			$subject = $this->subject($shield + ['detect' => true, 'enforce' => true], 'install-member-' . uniqid());
+			$record = Ruleset::fromPayload($payload, time())->toRecord(Kernel::sealKey('test-key'));
+			$subject->kernel()->store()->write($record);
+			$plugin = new class extends Plugin
+			{
+				public ?bool $authed = null;
+				
+				public ?bool $runs = null;
+				
+				protected function authed(): ?bool
+				{
+					return $this->authed;
+				}
+				
+				protected function staff(): ?bool
+				{
+					return $this->runs;
+				}
+			};
+			$plugin->authed = $authed;
+			$plugin->runs = $runs;
+			$saved = [$_SERVER, $_GET, $_POST];
+			$server = [
+				'REQUEST_METHOD' => 'POST',
+				'REQUEST_URI' => '/?action=fx_settings',
+				'HTTP_USER_AGENT' => 'Mozilla/5.0',
+				'REMOTE_ADDR' => '203.0.113.9',
+			];
+			$_SERVER = $server + $_SERVER;
+			$_GET = ['action' => 'fx_settings'];
+			$_POST = [];
+			try
+			{
+				$refusal = (fn(): ?Response => $this->judged($subject))->call($plugin);
+			}
+			finally
+			{
+				[$_SERVER, $_GET, $_POST] = $saved;
+			}
+			$named = $refusal?->getHeaders()[Plugin::HEADER_RULE]['value'] ?? null;
+			$kinds = array_map(static fn(array $report): string => $report[0], $this->reports);
+			
+			return [$refusal?->getHttpCode(), $named, $kinds];
+		};
+		$refused = [403, '21', [Verdict::KIND_BLOCK]];
+		$observed = [null, null, [Verdict::KIND_OBSERVE]];
+		
+		return $sent(false, null) === $refused
+			&& $sent(true, false) === $refused
+			&& $sent(true, true) === [null, null, []]
+			&& $sent(true, null) === $observed
+			&& $sent(true, false, []) === $observed
+			&& $sent(false, null, []) === $refused;
 	}
 	
 	/**

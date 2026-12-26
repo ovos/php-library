@@ -77,6 +77,8 @@ if(class_exists(Kernel::class, false) === false)
  *       platforms: [] # the kernel's platform modules (MODULES), e.g. [wordpress]; none = the core alone
  *       rest_prefix: '' # WordPress's REST prefix (rest_get_url_prefix()) for its module; '' = wp-json
  *       authed: yes   # whether the app tells who is signed in (callerTold()); absent says nothing
+ *       staff: yes    # whether the app tells which signed-in users run it (staffTold()); absent says nothing
+ *       roles: []     # the roles that carry an administrator's rights, e.g. [admin, owner]; none = none is watched
  *
  * Who is signed in: the request is signed in when the app's Ovos\Service\Auth
  * holds a user by the time the plugin runs (isAuthed()) — register the
@@ -89,6 +91,17 @@ if(class_exists(Kernel::class, false) === false)
  * What that user may do is the plugin's can(), unanswered unless an app
  * says: only a user it answers true for, on a request the browser says
  * came from the site itself, lets a block the machine set through.
+ *
+ * Who runs the app: `staff: yes` says the plugin's staff() answers whether
+ * the signed-in user is one of the people who run the app. A user it
+ * answers false for only has an account (a member): the request is judged,
+ * watched and held as one that is not signed in, and a rule for everybody
+ * but staff refuses it. The pull names the word, and codesafe then serves
+ * such a rule as it is written; without it the rule is served for callers
+ * who are not signed in, staff() is not asked and every signed-in user is
+ * trusted. `roles` names the roles that carry an administrator's rights
+ * here: a request that asks for one is watched for what the app does with
+ * it.
  *
  * detect and enforce are on unless set to no (codesafe docs/plans/shield-auto-deploy.md
  * D8): a site is protected without anyone opting in, and codesafe — the
@@ -296,7 +309,8 @@ class Shield
 	
 	public function kernel(): Kernel
 	{
-		return $this->kernel ??= new Kernel(
+		// both caller words are the config's: every pull names them, the Sender's shutdown pull among them
+		return $this->kernel ??= (new Kernel(
 			(string)$this->config?->url,
 			(string)$this->config?->key,
 			new Store($this->file(), $this->keyPrefix()),
@@ -306,7 +320,7 @@ class Shield
 			callerTold: $this->callerTold(),
 			ask: $this->ask,
 			own: $this->own,
-		);
+		))->staffTold($this->staffTold());
 	}
 	
 	/**
@@ -322,6 +336,49 @@ class Shield
 		$authed = $this->shieldConfig()['authed'] ?? null;
 		
 		return is_bool($authed) ? $authed : null;
+	}
+	
+	/**
+	 * Whether the app tells which signed-in users run it, as
+	 * `codesafe.shield.staff` says: only yes. The pull then names it
+	 * (Kernel::staffTold()) and codesafe serves a rule for everybody but
+	 * staff as it is written; without the word such a rule is served for
+	 * callers who are not signed in, and no answer of the app is read
+	 * (facts()). The config's word, never the request's, as callerTold()
+	 */
+	public function staffTold(): bool
+	{
+		return ($this->shieldConfig()['staff'] ?? null) === true;
+	}
+	
+	/**
+	 * The roles that carry an administrator's rights in this app, as
+	 * `codesafe.shield.roles` names them — a list or a comma list, as a
+	 * request spells them: one that asks for a role named here carries a
+	 * mark (Facts::$roles, which keeps what is a role's name, ROLES_MAX at
+	 * most). Null where the config names none
+	 *
+	 * @return ?list<string>
+	 */
+	public function roles(): ?array
+	{
+		$named = $this->shieldConfig()['roles'] ?? [];
+		if($named instanceof ArrayObject)
+		{
+			$named = $named->getArrayCopy();
+		}
+		$words = is_string($named) ? explode(',', $named) : (is_array($named) ? $named : []);
+		$roles = [];
+		foreach($words as $word)
+		{
+			$role = is_string($word) ? trim($word) : '';
+			if($role !== '')
+			{
+				$roles[] = $role;
+			}
+		}
+		
+		return $roles === [] ? null : $roles;
 	}
 	
 	/**
@@ -459,8 +516,13 @@ class Shield
 	 * or without an answer as the app's Auth does (isAuthed()); what that user
 	 * may do as $can answers (the plugin's can()), no answer without it;
 	 * whether a browser session proved that user as $session says (the
-	 * plugin's session()), no word without it. The headers ride along, the
-	 * browser's Sec-Fetch-Site among them
+	 * plugin's session()), no word without it; whether that user is one of
+	 * the people who run the app as $staff says (the plugin's staff()), read
+	 * only of a signed-in request and only where the config says the app
+	 * tells its staff (staffTold()), so the kernel knows no member the pull
+	 * did not say it can tell; the administrators' roles as the config names
+	 * them (roles()). The headers ride along, the browser's Sec-Fetch-Site
+	 * among them
 	 *
 	 * @param ?callable(string): ?bool $can
 	 */
@@ -469,8 +531,10 @@ class Shield
 		?bool $authed = null,
 		?callable $can = null,
 		?bool $session = null,
+		?bool $staff = null,
 	): Facts
 	{
+		$signedIn = ($authed ?? self::isAuthed($app)) === true;
 		// the parsed bags a virtual patch reads; `can` only as the app answers it: an app's roles are not the
 		// capabilities a vpatch names unless the app says so, and without an answer a signed-in request to a
 		// `lacks:` rule observes. No browser session is named (Facts::$who): every match of a block refuses and
@@ -480,7 +544,7 @@ class Shield
 			$_SERVER,
 			$_POST,
 			static fn(): string => (string)file_get_contents('php://input'),
-			($authed ?? self::isAuthed($app)) === true,
+			$signedIn,
 			// the visitor's address as the app reads it: behind a configured
 			// proxy the forwarded chain walked right to left, never a header a
 			// peer that is no proxy wrote
@@ -493,6 +557,8 @@ class Shield
 			platforms: $this->platforms(),
 			options: $this->options(),
 			session: $session,
+			roles: $this->roles(),
+			staff: $signedIn && $this->staffTold() ? $staff : null,
 		);
 	}
 	

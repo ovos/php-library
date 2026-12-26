@@ -96,6 +96,28 @@ class Wiring extends Test
 	}
 	
 	/**
+	 * RULE: beside authed(), the Shield plugin asks staff() whether the
+	 * signed-in user is one of the people who run the app — protected,
+	 * nothing in, true, false or no answer out, for an app's own
+	 * Plugins\Codesafe\Shield to answer — and answers nothing itself.
+	 * Falsify: answer false — every signed-in user of an app whose config
+	 * says it tells its staff is a member, and a rule for everybody but
+	 * staff refuses the app's own administrators.
+	 */
+	public function theShieldPluginAsksStaffAndAnswersNothingItself(): bool
+	{
+		$staff = new ReflectionMethod(Shield::class, 'staff');
+		$type = $staff->getReturnType();
+		
+		return $staff->isProtected()
+			&& $type instanceof ReflectionNamedType
+			&& $type->getName() === 'bool'
+			&& $type->allowsNull()
+			&& $staff->getParameters() === []
+			&& $staff->invoke(new Shield()) === null;
+	}
+	
+	/**
 	 * RULE: the sender reads `codesafe:` and nothing else — a leftover
 	 * `console:` section configures nothing.
 	 * Falsify: point Sender::CONFIG at 'console'.
