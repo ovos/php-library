@@ -1963,7 +1963,7 @@ and CLI arguments. Secrets always go; identities follow a policy.
 
 | Rule | Where it applies | Extend with |
 |------|------------------|-------------|
-| `Logger::$remove`: field names such as `password`, `token`, `api_key`, `auth` | array keys, `name=value` pairs in text, URL query names, CLI `--name=value` and the argument after a bare name, the path segment after a name (`/token/<value>`) | `addRemove()` |
+| `Logger::$remove`: field names such as `password`, `token`, `api_key`, `auth` | array keys, `name=value` pairs in text, URL query names, CLI `--name=value` and the argument after a bare name, the path segment after a name (`/token/<value>`); a segment made of a route's own words alone (`Logger::ROUTE_WORDS`) stays (`/auth/login`), except after a name with `pass`, `pwd`, `secret` or `credential` in it and after a name an application added | `addRemove()` |
 | `Logger::$queryNames`: `key`, `code`, `sig`, `otp`, `pin`, `hash`, … | URL query parameters only (`?key=` is a reset token, a `key` field is a cache key) | `addQueryNames()` |
 | `looksSecret()`: a JWT, a uuid, a long hex run, a long mixed-case run with digits | URL path segments; slugs and content-hashed assets (`app.<hash>.js`) stay | — |
 | Identities: e-mail addresses (by value, domain kept) and username fields | arrays, text, URLs, CLI arguments, when the policy masks | `addUsernames()` |

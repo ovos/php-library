@@ -344,6 +344,101 @@ class Logger extends Test
 			&& $logger->removeFromPath('/settings/token/') === '/settings/token/';
 	}
 	
+	/**
+	 * Behind a secret name a segment made of a route's own words alone stays,
+	 * and is read as a name in its turn; any other segment there is a value,
+	 * one part that is no route word is enough. A path redacted once reads
+	 * the same after a second pass.
+	 */
+	public function keepsARoutesOwnWordBehindASecretName(): bool
+	{
+		$logger = new Subject;
+		$paths = [
+			'/auth/login' => '/auth/login',
+			'/auth/logout' => '/auth/logout',
+			'/api/auth/signin' => '/api/auth/signin',
+			'/auth/sign_in' => '/auth/sign_in',
+			'/api/auth/forgot-password' => '/api/auth/forgot-password',
+			'/auth/refreshToken' => '/auth/refreshToken',
+			'/auth/v1/token' => '/auth/v1/token',
+			'/auth/v12/login' => '/auth/v12/login',
+			'/auth/login.php' => '/auth/login.php',
+			'/api/token/refresh' => '/api/token/refresh',
+			'/2fa/verify' => '/2fa/verify',
+			'/wp-json/jwt-auth/v1/token' => '/wp-json/jwt-auth/v1/token',
+			'/Auth/LOGIN' => '/Auth/LOGIN',
+			'/auth/SignIn' => '/auth/SignIn',
+			'/auth/abc123' => '/auth/[redacted]',
+			// letters alone, and no route's word
+			'/auth/qkzvbnmw' => '/auth/[redacted]',
+			'/auth/login-abc123' => '/auth/[redacted]',
+			'/auth/loginX9' => '/auth/[redacted]',
+			'/auth/v123' => '/auth/[redacted]',
+			'/otp/123456' => '/otp/[redacted]',
+			// separators alone hold no word
+			'/auth/-' => '/auth/[redacted]',
+			// the word that stays names the value behind it
+			'/auth/token/abc123' => '/auth/token/[redacted]',
+			'/auth/jwt/refresh/abc123' => '/auth/jwt/refresh/abc123',
+		];
+		foreach($paths as $path => $sent)
+		{
+			if($logger->removeFromPath($path) !== $sent || $logger->removeFromPath($sent) !== $sent)
+			{
+				return false;
+			}
+		}
+		
+		return $logger->removeFromUrl('/auth/login?token=abc&page=2') === '/auth/login?token=[redacted]&page=2'
+			&& Subject::routeWord('login')
+			&& Subject::routeWord('v2')
+			&& Subject::routeWord('') === false
+			&& Subject::routeWord('[redacted]') === false
+			&& Subject::routeWord('login;jsessionid=ab') === false;
+	}
+	
+	/**
+	 * A person makes up a password, a secret or a credential, so any word may
+	 * be one: no word stays behind such a name, an escaped one included.
+	 */
+	public function keepsNoWordBehindANameWhoseValueIsMadeUp(): bool
+	{
+		$logger = new Subject;
+		$paths = [
+			'/password/login' => '/password/[redacted]',
+			'/PASSWORD/Login' => '/PASSWORD/[redacted]',
+			'/users/password/new' => '/users/password/[redacted]',
+			'/pwd/reset' => '/pwd/[redacted]',
+			'/secret/reset' => '/secret/[redacted]',
+			'/credentials/login' => '/credentials/[redacted]',
+			'/auth/password/reset' => '/auth/password/[redacted]',
+			'/p%61ssword/login' => '/p%61ssword/[redacted]',
+		];
+		foreach($paths as $path => $sent)
+		{
+			if($logger->removeFromPath($path) !== $sent || $logger->removeFromPath($sent) !== $sent)
+			{
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	/**
+	 * A name an application added says nothing of who makes its value up: no
+	 * word stays behind it, while the library's own names keep theirs.
+	 */
+	public function keepsNoWordBehindAnApplicationsOwnName(): bool
+	{
+		$logger = (new Subject)->addRemove(['~kennwort~i']);
+		
+		return $logger->removeFromPath('/kennwort/login') === '/kennwort/[redacted]'
+			&& $logger->removeFromPath('/api/kennwort/reset') === '/api/kennwort/[redacted]'
+			&& $logger->removeFromPath('/auth/login') === '/auth/login'
+			&& (new Subject)->removeFromPath('/kennwort/login') === '/kennwort/login';
+	}
+	
 	/** A readable slug is not a secret, however long it is. */
 	public function leavesReadableSlugsIntact(): bool
 	{

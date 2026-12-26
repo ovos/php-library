@@ -50,6 +50,7 @@ use function trim;
 use const JSON_PRETTY_PRINT;
 use const JSON_THROW_ON_ERROR;
 use const PHP_EOL;
+use const PREG_SPLIT_NO_EMPTY;
 
 /**
  * Logger
@@ -112,6 +113,40 @@ class Logger extends Service implements Writer
 		. '|svg|png|jpe?g|gif|webp|avif|ico|bmp'
 		. '|mp3|mp4|webm|ogg|wav)$~i';
 	
+	/**
+	 * The words a route is made of where a path names a credential's kind and
+	 * carries none: /auth/login, /token/refresh, /2fa/verify. No generated
+	 * credential reads as one of them, so removeFromPath() leaves a segment
+	 * made of them alone standing (routeWord()). A fixed list: behind such a
+	 * name any other word reads [redacted], as a value does.
+	 */
+	public const array ROUTE_WORDS = [
+		// signing in and out
+		'login', 'logon', 'logout', 'logoff', 'log', 'signin', 'signout', 'signup', 'signon', 'signoff', 'sign',
+		'in', 'out', 'up', 'on', 'off', 'register', 'registration', 'authenticate', 'authentication',
+		'authorize', 'authorise', 'authorization', 'auth', 'oauth', 'oauth2', 'oidc', 'openid', 'connect',
+		'saml', 'sso', 'ldap', 'local', 'basic', 'guest',
+		// a session and what it is kept by
+		'session', 'sessions', 'token', 'tokens', 'jwt', 'refresh', 'renew', 'revoke', 'introspect', 'userinfo',
+		'callback', 'redirect', 'return', 'csrf', 'xsrf', 'cookie', 'cookies', 'nonce',
+		// a password and a second factor on their way
+		'password', 'forgot', 'forgotten', 'reset', 'recover', 'recovery', 'change', 'update', 'confirm',
+		'confirmation', 'verify', 'verification', 'validate', 'check', 'challenge', 'otp', 'totp', 'mfa', '2fa',
+		'two', 'factor', 'code', 'magic', 'link', 'email', 'sms',
+		// the request around them
+		'new', 'create', 'edit', 'delete', 'request', 'send', 'resend', 'setup', 'enable', 'disable', 'force',
+		'status', 'info', 'error', 'success', 'failure', 'flow', 'provider', 'providers', 'credentials', 'me',
+		'user', 'users', 'account', 'accounts', 'profile', 'admin', 'api', 'rest', 'protocol', 'realms',
+		// a script's or a document's suffix
+		'php', 'html', 'json',
+	];
+	
+	/**
+	 * The secret names whose value a person makes up: any word may be that
+	 * value, so removeFromPath() keeps no route word behind one of them.
+	 */
+	protected const string MADE_UP_NAMES = '~pass|pwd|secret|credential~i';
+	
 	protected string $dir = 'events';
 	
 	protected string $file = 'events';
@@ -120,8 +155,11 @@ class Logger extends Service implements Writer
 	#[InjectArrayObject('logger')]
 	protected ?ArrayObject $config = null;
 	
-	/** Field-name patterns whose values are replaced with [redacted]. */
-	protected array $remove = [
+	/**
+	 * The library's own field-name patterns whose values are replaced with
+	 * [redacted]: what $remove starts from.
+	 */
+	protected const array REMOVE = [
 		'~pass(word|wd)?~i',
 		'~pwd~i',
 		'~token~i',
@@ -143,6 +181,9 @@ class Logger extends Service implements Writer
 		'~(?<![a-z0-9])(otp|totp|mfa|2fa)([_-]?codes?)?(?![a-z0-9])~i',
 		'~(?<![a-z])auth(?![a-z])~i',
 	];
+	
+	/** Field-name patterns whose values are replaced with [redacted]. */
+	protected array $remove = self::REMOVE;
 	
 	/**
 	 * Names that are credentials only as URL query parameters: a reset key
@@ -486,7 +527,10 @@ class Logger extends Service implements Writer
 	
 	/**
 	 * Path segments: the value after a secret name (/token/value) and every
-	 * token-shaped segment (looksSecret()) become [redacted]; slugs stay.
+	 * token-shaped segment (looksSecret()) become [redacted]; slugs stay, and
+	 * so does a route's own word after a secret name (/auth/login), unless a
+	 * person makes that name's value up (/password/login) or an application
+	 * added the name (keepsRouteWord()).
 	 */
 	public function removeFromPath(
 		string $path,
@@ -496,12 +540,19 @@ class Logger extends Service implements Writer
 		$last = count($segments) - 1;
 		for($index = 0; $index < $last; $index++)
 		{
-			if($segments[$index] !== ''
-				&& $segments[$index + 1] !== ''
-				&& $this->isSecretName(rawurldecode($segments[$index])))
+			$name = rawurldecode($segments[$index]);
+			if($name === ''
+				|| $segments[$index + 1] === ''
+				|| $this->isSecretName($name) === false)
 			{
-				$segments[++$index] = '[redacted]';
+				continue;
 			}
+			// a route's own word is no credential: it stays, and is read as a name in its turn
+			if(self::routeWord($segments[$index + 1]) && $this->keepsRouteWord($name))
+			{
+				continue;
+			}
+			$segments[++$index] = '[redacted]';
 		}
 		
 		return (string)preg_replace_callback(
@@ -511,6 +562,47 @@ class Logger extends Service implements Writer
 				: $match[0],
 			implode('/', $segments),
 		);
+	}
+	
+	/**
+	 * Whether a route's own word may stand behind a secret name: behind one of
+	 * the library's own names (REMOVE) whose value no person makes up. A name
+	 * an application added says nothing of who makes its value up, so no word
+	 * stays behind it.
+	 */
+	protected function keepsRouteWord(
+		string $name,
+	): bool
+	{
+		return $this->matchesAny(self::REMOVE, $name) && preg_match(self::MADE_UP_NAMES, $name) !== 1;
+	}
+	
+	/**
+	 * Whether a path segment is made of a route's own words alone
+	 * (ROUTE_WORDS): each part between `-`, `_` and `.`, and each hump of
+	 * camelCase, is one of them or an API version (`v1`), whatever the case:
+	 * `login`, `forgot-password`, `sign_in`, `refreshToken`. One part that is
+	 * none makes the segment a value.
+	 */
+	public static function routeWord(
+		string $segment,
+	): bool
+	{
+		$parts = preg_split('~[-_.]+|(?<=[a-z])(?=[A-Z])~', $segment, -1, PREG_SPLIT_NO_EMPTY);
+		if($parts === false || $parts === [])
+		{
+			return false;
+		}
+		foreach($parts as $part)
+		{
+			$word = strtolower($part);
+			if(in_array($word, self::ROUTE_WORDS, true) === false && preg_match('~^v[0-9]{1,2}$~D', $word) !== 1)
+			{
+				return false;
+			}
+		}
+		
+		return true;
 	}
 	
 	/**
