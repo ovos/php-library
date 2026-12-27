@@ -7959,6 +7959,7 @@ final class Kernel
 	 * database to sleep. Only the first Armed::VALUE_BYTES bytes are read
 	 *
 	 * @param ?array{names: list<string>, longest: int, claim: string} $roles the roles the host told (Facts::rolesOf())
+	 * @param ?int $documents the bytes the request's pass may still read as GraphQL (Graphql::opens())
 	 * @return ?array{kinds: list<string>, value: string, host: string, asked: int, role?: string}
 	 */
 	public static function markOf(
@@ -7966,6 +7967,7 @@ final class Kernel
 		string $host,
 		?int &$references = null,
 		?array $roles = null,
+		?int &$documents = null,
 	): ?array
 	{
 		$text = strlen($value) > Armed::VALUE_BYTES ? substr($value, 0, Armed::VALUE_BYTES) : $value;
@@ -7978,7 +7980,12 @@ final class Kernel
 			return $role === '' ? null : $named;
 		}
 		$kinds = [];
-		if(strpbrk($text, '\'"') !== false && preg_match(Armed::SQL_WORD, $text) === 1)
+		$quoted = strpbrk($text, '\'"') !== false && preg_match(Armed::SQL_WORD, $text) === 1;
+		$marked = self::markup($text, $references);
+		// a GraphQL document with plain strings, read only for a mark it can answer: where its arguments open
+		$opens = $quoted || $marked ? Graphql::opens($value, $documents) : null;
+		// its quotes are the document's own
+		if($quoted && $opens === null)
 		{
 			$kinds[] = Armed::MARK_SQL;
 		}
@@ -8005,7 +8012,11 @@ final class Kernel
 		{
 			$kinds[] = Armed::MARK_OBJECT;
 		}
-		if(self::markup($text, $references))
+		// the name where its arguments open is an argument's and begins no link; a reference may write markup
+		$own = $opens !== null
+			&& str_contains($text, '&') === false
+			&& self::markup(Graphql::closed($text, $opens)) === false;
+		if($marked && $own === false)
 		{
 			$kinds[] = Armed::MARK_MARKUP;
 		}
@@ -8063,9 +8074,10 @@ final class Kernel
 	 * the form and a JSON body, the body's only where the request declares
 	 * at most Armed::BODY_MAX bytes; Armed::VALUES_MAX values and
 	 * Armed::MARKS_MAX marks at most, Armed::VISITS_MAX elements looked at
-	 * in all, whatever they are, and Armed::REFERENCES_MAX character
-	 * references decoded in all: a request without a mark costs what the
-	 * caps let the pass visit, never what it sends. Where the host told its
+	 * in all, whatever they are, Armed::REFERENCES_MAX character
+	 * references decoded and Armed::DOCUMENT_BYTES bytes read as GraphQL in
+	 * all: a request without a mark costs what the caps let the pass visit,
+	 * never what it sends. Where the host told its
 	 * administrators' roles (Facts::$roles), a value or a key that names one
 	 * is a mark too. Refuses and changes nothing
 	 *
@@ -8089,9 +8101,10 @@ final class Kernel
 		$seen = 0;
 		$visits = 0;
 		$references = Armed::REFERENCES_MAX;
+		$documents = Armed::DOCUMENT_BYTES;
 		foreach($bags as $bag => $fields)
 		{
-			self::marksIn($bag, $fields, '', 1, $host, $marks, $seen, $visits, $references, $facts->roles);
+			self::marksIn($bag, $fields, '', 1, $host, $marks, $seen, $visits, $references, $documents, $facts->roles);
 		}
 		
 		return $marks;
@@ -8120,6 +8133,7 @@ final class Kernel
 		int &$seen,
 		int &$visits,
 		int &$references,
+		int &$documents,
 		?array $roles = null,
 	): void
 	{
@@ -8138,7 +8152,19 @@ final class Kernel
 				if($depth < Armed::DEPTH && $value !== [])
 				{
 					$inner = $name === '' ? (string)$key : $name . '.' . $key;
-					self::marksIn($bag, $value, $inner, $depth + 1, $host, $marks, $seen, $visits, $references, $roles);
+					self::marksIn(
+						$bag,
+						$value,
+						$inner,
+						$depth + 1,
+						$host,
+						$marks,
+						$seen,
+						$visits,
+						$references,
+						$documents,
+						$roles,
+					);
 				}
 				
 				continue;
@@ -8155,7 +8181,9 @@ final class Kernel
 				continue;
 			}
 			$seen++;
-			$mark = strlen($text) < Armed::NEEDLE_MIN ? null : self::markOf($text, $host, $references, $roles);
+			$mark = strlen($text) < Armed::NEEDLE_MIN
+				? null
+				: self::markOf($text, $host, $references, $roles, $documents);
 			// the key's claim beside what the value carries, or alone
 			if($keyed !== '' && isset($mark['role']) === false)
 			{
@@ -15546,6 +15574,558 @@ final class Kernel
 }
 
 /**
+ * A GraphQL document, read as far as a mark needs one (Kernel::markOf()):
+ * whether a value is a document whose strings are plain, and where its
+ * arguments open. The quotes in such a value are the document's own and the
+ * words around them its fields' names, so a quote beside a word of SQL says
+ * nothing of its caller. And the name behind the `(` of its arguments is an
+ * argument's, so `(data:` there begins no link.
+ *
+ * The grammar is read, not the tokens alone, so that what passes is a
+ * statement nowhere a value is put into SQL. In no quotes it is none: each
+ * string stands behind a name and a colon, in parentheses. In a statement's
+ * single quotes it ends nothing, for it holds none. In double quotes what a
+ * statement would run is the strings, and a plain one holds no quote, no
+ * backslash, no control byte, nothing that opens a comment in SQL and no
+ * word of SQL. A comment holds no quote and no backslash. A page reads a
+ * link at a value's beginning or behind the `=` of an attribute: a document
+ * begins with `{` or a word of its own, and no `=` stands before its
+ * arguments
+ */
+final class Graphql
+{
+	/** the words an operation begins with where it does not begin with `{`, and the one a fragment does */
+	public const OPERATIONS = ['query', 'mutation', 'subscription'];
+	
+	public const FRAGMENT = 'fragment';
+	
+	/** the word before the type a fragment is of */
+	public const ON = 'on';
+	
+	/** how deep selections, lists and objects may nest */
+	public const DEPTH = 32;
+	
+	/** a name, read at a place, and the bytes one is written with */
+	protected const NAME = '~[A-Za-z_][A-Za-z0-9_]*+~A';
+	
+	protected const NAME_BYTES = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789';
+	
+	/** a number as a document writes one, read at a place, the bytes one begins with and the ones it is written with */
+	protected const NUMBER = '~-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?~A';
+	
+	protected const NUMBER_START = '-0123456789';
+	
+	protected const NUMBER_BYTES = '-+.0123456789eE';
+	
+	/** what a document's parts are set apart by */
+	protected const BLANKS = " \t\n\r,";
+	
+	/** what a plain string holds: no quote, no backslash, no `#` and no control byte */
+	protected const STRING = '~[^"\'`\\\\#\x00-\x1f]*+~A';
+	
+	/** where the look at a comment stops: at a quote or a backslash, which spoil it, and at its line's end */
+	protected const COMMENT_STOPS = "\"'`\\\n\r";
+	
+	protected int $at = 0;
+	
+	protected int $end;
+	
+	/** the cut text ended amid a document: what was read is one's beginning */
+	protected bool $over = false;
+	
+	/** a comment held a quote or a backslash */
+	protected bool $spoilt = false;
+	
+	protected int $depth = 0;
+	
+	/** what the strings hold, a line each */
+	protected string $strings = '';
+	
+	/** @var list<int> where arguments open: the place of each `(` */
+	protected array $opens = [];
+	
+	/** where peek() found a byte last: a second look at that place scans nothing */
+	protected int $looked = -1;
+	
+	/**
+	 * @param bool $cut the text is the beginning of a longer one
+	 */
+	protected function __construct(
+		protected string $text,
+		protected bool $cut,
+	)
+	{
+		$this->end = strlen($text);
+	}
+	
+	/**
+	 * Where the arguments of a GraphQL document open, the place of each
+	 * `(`, when the value is a document whose strings are plain; null for
+	 * any other value. Only the first Armed::VALUE_BYTES bytes are read: a
+	 * longer value may end anywhere, a shorter one is a whole document
+	 *
+	 * @param ?int $left the bytes a request's pass may still read as GraphQL: a value that no longer fits is not read
+	 * @return ?list<int>
+	 */
+	public static function opens(
+		string $value,
+		?int &$left = null,
+	): ?array
+	{
+		$cut = strlen($value) > Armed::VALUE_BYTES;
+		$text = $cut ? substr($value, 0, Armed::VALUE_BYTES) : $value;
+		if($left !== null && strlen($text) > $left)
+		{
+			return null;
+		}
+		$reader = new self($text, $cut);
+		$read = $reader->document();
+		if($left !== null)
+		{
+			// what was read counts, a document or not
+			$left-= $reader->at;
+		}
+		$plain = $read
+			&& $reader->spoilt === false
+			&& preg_match(Armed::SQL_WORD, $reader->strings) !== 1;
+		
+		return $plain ? $reader->opens : null;
+	}
+	
+	/** whether a value is a GraphQL document whose strings are plain */
+	public static function plain(
+		string $value,
+	): bool
+	{
+		return self::opens($value) !== null;
+	}
+	
+	/**
+	 * A text with a blank where each of a document's arguments opens: what
+	 * it holds beside their first names
+	 *
+	 * @param list<int> $opens
+	 */
+	public static function closed(
+		string $text,
+		array $opens,
+	): string
+	{
+		foreach($opens as $at)
+		{
+			$text[$at] = ' ';
+		}
+		
+		return $text;
+	}
+	
+	/** one definition at least, and nothing else. Every reader below answers $over where it fails: true past a cut */
+	protected function document(): bool
+	{
+		$definitions = 0;
+		while(true)
+		{
+			if($this->peek() === '')
+			{
+				return $definitions > 0;
+			}
+			if($this->definition() === false)
+			{
+				return false;
+			}
+			if($this->over)
+			{
+				return true;
+			}
+			$definitions++;
+		}
+	}
+	
+	/** a selection alone, an operation or a fragment */
+	protected function definition(): bool
+	{
+		if($this->peek() === '{')
+		{
+			return $this->selections();
+		}
+		$word = $this->name();
+		if($word === self::FRAGMENT)
+		{
+			$name = $this->name();
+			$typed = $name !== ''
+				&& $name !== self::ON
+				&& $this->name() === self::ON
+				&& $this->name() !== '';
+			if($typed === false)
+			{
+				return $this->over;
+			}
+			
+			return $this->directives(false) && $this->selections();
+		}
+		if(in_array($word, self::OPERATIONS, true) === false)
+		{
+			return $this->over;
+		}
+		// an operation may carry a name
+		$this->name();
+		if($this->peek() === '(' && $this->variables() === false)
+		{
+			return false;
+		}
+		
+		return $this->directives(false) && $this->selections();
+	}
+	
+	/** `{`, one selection at least, `}` */
+	protected function selections(): bool
+	{
+		if($this->take('{') === false)
+		{
+			return $this->over;
+		}
+		$this->depth++;
+		if($this->depth > self::DEPTH)
+		{
+			return false;
+		}
+		$count = 0;
+		while(true)
+		{
+			if($this->take('}'))
+			{
+				$this->depth--;
+				
+				return $count > 0;
+			}
+			if($this->over || $this->selection() === false)
+			{
+				return $this->over;
+			}
+			$count++;
+		}
+	}
+	
+	/** a field, with or without another name before it, or a spread */
+	protected function selection(): bool
+	{
+		if($this->peek() === '.')
+		{
+			return $this->spread();
+		}
+		if($this->name() === '' || ($this->take(':') && $this->name() === ''))
+		{
+			return $this->over;
+		}
+		if($this->peek() === '(' && $this->arguments(false) === false)
+		{
+			return false;
+		}
+		
+		return $this->directives(false) && ($this->peek() !== '{' || $this->selections());
+	}
+	
+	/** `...` and a fragment's name, or a selection of a type's own */
+	protected function spread(): bool
+	{
+		$dots = substr($this->text, $this->at, 3);
+		if($dots !== '...')
+		{
+			// a cut may fall amid the dots
+			$this->over = $this->cut && ($dots === '.' || $dots === '..');
+			
+			return $this->over;
+		}
+		$this->at+= 3;
+		$name = $this->name();
+		if($name !== '' && $name !== self::ON)
+		{
+			return $this->directives(false);
+		}
+		if($name === self::ON && $this->name() === '')
+		{
+			return $this->over;
+		}
+		
+		return $this->directives(false) && $this->selections();
+	}
+	
+	/** `(`, one `name: value` at least, `)`; a constant one holds no variable */
+	protected function arguments(
+		bool $constant,
+	): bool
+	{
+		$this->opens[] = $this->at;
+		$this->at++;
+		$count = 0;
+		while(true)
+		{
+			if($this->take(')'))
+			{
+				return $count > 0;
+			}
+			$valued = $this->over === false
+				&& $this->name() !== ''
+				&& $this->take(':')
+				&& $this->value($constant);
+			if($valued === false)
+			{
+				return $this->over;
+			}
+			$count++;
+		}
+	}
+	
+	/** `(`, one `$name: type` at least, each with or without `= value` and directives, `)` */
+	protected function variables(): bool
+	{
+		$this->at++;
+		$count = 0;
+		while(true)
+		{
+			if($this->take(')'))
+			{
+				return $count > 0;
+			}
+			$typed = $this->over === false
+				&& $this->take('$')
+				&& $this->name() !== ''
+				&& $this->take(':')
+				&& $this->type();
+			$whole = $typed
+				&& ($this->take('=') === false || $this->value(true))
+				&& $this->directives(true);
+			if($whole === false)
+			{
+				return $this->over;
+			}
+			$count++;
+		}
+	}
+	
+	/** a type's name or a list of a type, each with or without `!` */
+	protected function type(): bool
+	{
+		if($this->take('['))
+		{
+			$this->depth++;
+			if($this->depth > self::DEPTH || $this->type() === false || $this->take(']') === false)
+			{
+				return $this->over;
+			}
+			$this->depth--;
+		}
+		elseif($this->name() === '')
+		{
+			return $this->over;
+		}
+		$this->take('!');
+		
+		return true;
+	}
+	
+	/** any number of `@name`, each with or without arguments */
+	protected function directives(
+		bool $constant,
+	): bool
+	{
+		while($this->take('@'))
+		{
+			if($this->name() === '')
+			{
+				return $this->over;
+			}
+			if($this->peek() === '(' && $this->arguments($constant) === false)
+			{
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	/**
+	 * A string, a number, a list, an object, a name (an enum's value, true,
+	 * false, null) or, in no constant, a variable
+	 */
+	protected function value(
+		bool $constant,
+	): bool
+	{
+		$byte = $this->peek();
+		if($byte === '"')
+		{
+			return $this->string();
+		}
+		if($byte !== '' && str_contains(self::NUMBER_START, $byte))
+		{
+			return $this->number();
+		}
+		if($byte === '[' || $byte === '{')
+		{
+			return $this->nested($byte, $constant);
+		}
+		if($byte === '$')
+		{
+			if($constant)
+			{
+				return false;
+			}
+			$this->at++;
+		}
+		
+		return $this->name() !== '' || $this->over;
+	}
+	
+	/** a list's values or an object's `name: value`, to the bracket that closes the one it opened with */
+	protected function nested(
+		string $open,
+		bool $constant,
+	): bool
+	{
+		$this->at++;
+		$this->depth++;
+		if($this->depth > self::DEPTH)
+		{
+			return false;
+		}
+		$close = $open === '[' ? ']' : '}';
+		while(true)
+		{
+			if($this->take($close))
+			{
+				$this->depth--;
+				
+				return true;
+			}
+			$named = $open === '[' || ($this->name() !== '' && $this->take(':'));
+			if($this->over || $named === false || $this->value($constant) === false)
+			{
+				return $this->over;
+			}
+		}
+	}
+	
+	/** a plain string, kept for the look at its words; a block string is none, it holds what it likes */
+	protected function string(): bool
+	{
+		if(substr($this->text, $this->at, 3) === '"""')
+		{
+			return false;
+		}
+		$from = $this->at + 1;
+		preg_match(self::STRING, $this->text, $found, 0, $from);
+		$held = $found[0] ?? '';
+		$stop = $from + strlen($held);
+		// a quote, a backslash, a control byte or `#`
+		if($stop < $this->end && $this->text[$stop] !== '"')
+		{
+			return false;
+		}
+		if(str_contains($held, '--') || str_contains($held, '/*'))
+		{
+			return false;
+		}
+		$this->strings.= "\n" . $held;
+		// one the cut text ends in is read as far as it goes
+		$this->over = $stop === $this->end && $this->cut;
+		$this->at = min($stop + 1, $this->end);
+		
+		return $stop < $this->end || $this->over;
+	}
+	
+	/** a number, with no letter and no digit right behind it */
+	protected function number(): bool
+	{
+		// a cut may fall amid a number
+		if($this->cut && $this->at + strspn($this->text, self::NUMBER_BYTES, $this->at) === $this->end)
+		{
+			$this->at = $this->end;
+			$this->over = true;
+			
+			return true;
+		}
+		if(preg_match(self::NUMBER, $this->text, $found, 0, $this->at) !== 1)
+		{
+			return false;
+		}
+		$this->at+= strlen($found[0]);
+		$next = $this->at < $this->end ? $this->text[$this->at] : '';
+		
+		return $next === '' || str_contains(self::NAME_BYTES, $next) === false;
+	}
+	
+	/** the name that stands next, '' for none; one the cut text ends in may be the beginning of any */
+	protected function name(): string
+	{
+		if($this->peek() === '' || preg_match(self::NAME, $this->text, $found, 0, $this->at) !== 1)
+		{
+			return '';
+		}
+		$this->at+= strlen($found[0]);
+		$this->over = $this->at === $this->end && $this->cut;
+		
+		return $found[0];
+	}
+	
+	/** whether the byte stands next, which is then passed */
+	protected function take(
+		string $byte,
+	): bool
+	{
+		if($this->peek() !== $byte)
+		{
+			return false;
+		}
+		$this->at++;
+		
+		return true;
+	}
+	
+	/**
+	 * The byte that stands next, blanks, commas and comments passed over;
+	 * '' at the end and at a comment that is spoilt
+	 */
+	protected function peek(): string
+	{
+		if($this->at === $this->looked)
+		{
+			return $this->text[$this->at];
+		}
+		$at = $this->at;
+		while($at < $this->end)
+		{
+			$at+= strspn($this->text, self::BLANKS, $at);
+			if($at >= $this->end)
+			{
+				break;
+			}
+			if($this->text[$at] !== '#')
+			{
+				$this->at = $at;
+				$this->looked = $at;
+				
+				return $this->text[$at];
+			}
+			// a comment runs to its line's end
+			$stop = $at + 1 + strcspn($this->text, self::COMMENT_STOPS, $at + 1);
+			if($stop < $this->end && $this->text[$stop] !== "\n" && $this->text[$stop] !== "\r")
+			{
+				$this->spoilt = true;
+				$this->at = $at;
+				
+				return '';
+			}
+			$at = $stop;
+		}
+		$this->at = $this->end;
+		$this->over = $this->cut;
+		
+		return '';
+	}
+}
+
+/**
  * A request the kernel let pass and armed (Kernel::arm()): the marks its
  * values carried and the watching rules it matched, and what the host then
  * saw the site do with it. A witness only watches: nothing here changes a
@@ -15637,6 +16217,14 @@ final class Armed
 	 * more for a body made of references
 	 */
 	public const REFERENCES_MAX = 1024;
+	
+	/**
+	 * The bytes one request's pass reads as GraphQL, over all its values:
+	 * a value that no longer fits in them keeps the marks it is written
+	 * with, so the pass costs no more for a request made of documents. A
+	 * JSON body that is looked at holds no more (BODY_MAX)
+	 */
+	public const DOCUMENT_BYTES = 4096;
 	
 	/** a numeric character reference to an ASCII character, decimal or hexadecimal; one to any other character is none */
 	public const NUMERIC_REFERENCE = '~&#(?:[xX]0*([0-7]?[0-9a-fA-F])(?![0-9a-fA-F])|0*(1[01][0-9]|12[0-7]|[0-9]{1,2})(?![0-9]));?~';
