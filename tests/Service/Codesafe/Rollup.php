@@ -10,6 +10,7 @@ use Ovos\Exception\NotFoundException;
 use Ovos\Request;
 use Ovos\Response;
 use Ovos\Service\Codesafe\Rollup as CodesafeRollup;
+use Ovos\Service\Codesafe\Untracked;
 use APCUIterator;
 use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
@@ -22,10 +23,12 @@ use function bin2hex;
 use function class_alias;
 use function count;
 use function function_exists;
+use function gethostname;
 use function intdiv;
 use function preg_quote;
 use function random_bytes;
 use function str_repeat;
+use function str_starts_with;
 use function strlen;
 use function substr;
 use function time;
@@ -859,6 +862,56 @@ class Rollup extends Test
 		return count($rollup->sent) === 3
 			&& $first[1] === 1 && $second === [$first[0], 2]
 			&& $restarted[1] === 1 && $restarted[0] !== $first[0];
+	}
+	
+	/**
+	 * RULE: a fragment names what sent it in the word the hello says, beside
+	 * the machine it was counted on, so codesafe knows which client a server
+	 * runs before any error arrives. Skipped without APCu. Falsify: ship no
+	 * client.
+	 */
+	public function aFragmentNamesItsSender(): bool
+	{
+		if(function_exists('apcu_enabled') === false || apcu_enabled() === false)
+		{
+			return true;
+		}
+		$config = new ArrayObject([
+			'enabled' => true,
+			'url' => 'https://console.invalid',
+			'key' => 'k',
+			'rollups' => true,
+		]);
+		$rollup = new class($config, 'install-sender-' . uniqid()) extends CodesafeRollup
+		{
+			/** @var list<array<string, mixed>> */
+			public array $sent = [];
+			
+			public function shipMinute(
+				int $minute,
+			): void
+			{
+				apcu_store($this->key(($minute - 1) . ':requests'), 3);
+				$this->flush($minute);
+			}
+			
+			protected function send(
+				array $payload,
+			): ?string
+			{
+				$this->sent[] = $payload;
+				
+				return null;
+			}
+		};
+		$rollup->shipMinute(intdiv(time(), 60));
+		apcu_delete(new APCUIterator('~^' . preg_quote($rollup->getPrefix(), '~') . '~'));
+		$fragment = $rollup->sent[0] ?? [];
+		
+		return count($rollup->sent) === 1
+			&& ($fragment['client'] ?? null) === Untracked::client()
+			&& str_starts_with(Untracked::client(), 'php-library/')
+			&& ($fragment['host'] ?? null) === CodesafeRollup::hostName((string)gethostname());
 	}
 	
 	/**

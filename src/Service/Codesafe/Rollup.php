@@ -872,9 +872,9 @@ class Rollup
 	}
 	
 	/**
-	 * The finished fragment: the assembled counters plus the APCu-held
-	 * identity — host, the pool marker, and the monotonic seq codesafe
-	 * dedups retries by
+	 * The finished fragment: the assembled counters plus what sent it, the
+	 * client's name and the APCu-held identity — host, the pool marker, and
+	 * the monotonic seq codesafe dedups retries by
 	 */
 	protected function payload(
 		int $minute,
@@ -893,6 +893,8 @@ class Rollup
 		return [
 			'v' => 1,
 			'type' => 'rollup',
+			// what sent it, in the word the hello says: codesafe learns which client a server runs
+			'client' => Untracked::client(),
 			'host' => self::hostName((string)gethostname()),
 			'instance' => $this->instance(),
 			'seq' => $seq,

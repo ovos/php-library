@@ -53,6 +53,7 @@ use function filemtime;
 use function filesize;
 use function fopen;
 use function function_exists;
+use function gethostname;
 use function http_response_code;
 use function in_array;
 use function intdiv;
@@ -1263,6 +1264,9 @@ class Sender extends Service
 		// the tags a deployment stamps on every event (codesafe.tags): a
 		// tenant, a region, a team — constant across the batch
 		$tags = $this->tags();
+		// the machine under the name its rollups come under (Rollup::payload()): codesafe tells by
+		// it on which of a project's servers an error is — constant across the batch
+		$server = Rollup::hostName((string)gethostname());
 		
 		$errors = [];
 		foreach($this->queue as $payload)
@@ -1299,6 +1303,11 @@ class Sender extends Service
 			if(is_string($extra['matched'] ?? null))
 			{
 				$extra['matched'] = $logger->removeText($extra['matched']);
+			}
+			// a name the application gave stays; a machine without a usable name says none
+			if($server !== '')
+			{
+				$extra+= ['server' => $server];
 			}
 			$payload['context'] = array_replace($context['context'],
 					$payload['context'] ?? [])

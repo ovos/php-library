@@ -53,6 +53,7 @@ use function count;
 use function file_get_contents;
 use function function_exists;
 use function gc_collect_cycles;
+use function gethostname;
 use function in_array;
 use function json_decode;
 use function json_encode;
@@ -1681,12 +1682,12 @@ class Sender extends Test
 		$context = $batch[0]['context'] ?? [];
 		$otlp = json_encode(Otlp::request($batch), JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
 		
-		return ($context['extra'] ?? null) === [
+		return ($context['extra'] ?? null) === $this->withServer([
 				'email' => 'anna.berger@example.com',
 				'username' => 'annab',
 				'password' => '[redacted]',
 				'note' => 'cc bob@x.co',
-			]
+			])
 			&& ($context['args'] ?? null) === ['cli.php', 'mail', '--to=anna@example.at',
 				'--password=[redacted]', 'api_key', '[redacted]', 'bob@x.co']
 			&& ($batch[0]['message'] ?? '') === 'mail to anna@example.at failed'
@@ -1726,12 +1727,12 @@ class Sender extends Test
 			'password' => 'hunter22',
 		]);
 		
-		return ($sender->batch()[0]['context']['extra'] ?? null) === [
+		return ($sender->batch()[0]['context']['extra'] ?? null) === $this->withServer([
 			'email' => 'anna.berger@example.com',
 			'username' => 'annab',
 			'nick' => 'm***i*',
 			'password' => '[redacted]',
-		];
+		]);
 	}
 	
 	/**
@@ -2505,6 +2506,38 @@ class Sender extends Test
 		apcu_delete(new APCUIterator('~^' . preg_quote($cachePrefix, '~') . '~'));
 		
 		return $routes;
+	}
+	
+	/**
+	 * The extra bag a report carries: what the application gave, and the
+	 * machine's name after it where the machine has a usable one
+	 */
+	protected function withServer(
+		array $extra,
+	): array
+	{
+		$server = CodesafeRollup::hostName((string)gethostname());
+		
+		return $server === '' ? $extra : $extra + ['server' => $server];
+	}
+	
+	/**
+	 * RULE: a report names the machine it came from under the name the
+	 * machine's rollups come under, so codesafe can tell on which of a
+	 * project's servers an error is; a name the application gives stays.
+	 * Falsify: send no name, or let the machine's name win.
+	 */
+	public function aReportNamesItsServerAsItsRollupsDo(): bool
+	{
+		$sender = $this->makeBatchSender();
+		$sender->captureException(new Exception('first'));
+		$sender->captureException(new Exception('second'), ['server' => 'api-7']);
+		$batch = $sender->batch();
+		$server = CodesafeRollup::hostName((string)gethostname());
+		
+		return $server !== ''
+			&& ($batch[0]['context']['extra'] ?? null) === ['server' => $server]
+			&& ($batch[1]['context']['extra'] ?? null) === ['server' => 'api-7'];
 	}
 	
 	/**
