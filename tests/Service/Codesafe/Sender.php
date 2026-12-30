@@ -36,6 +36,7 @@ use WeakReference;
 
 use function apcu_delete;
 use function apcu_enabled;
+use function apcu_store;
 use function array_column;
 use function array_filter;
 use function array_intersect;
@@ -56,10 +57,12 @@ use function in_array;
 use function json_decode;
 use function json_encode;
 use function mb_strlen;
+use function md5;
 use function Ovos\container;
 use function preg_match;
 use function preg_match_all;
 use function preg_quote;
+use function preg_replace;
 use function random_bytes;
 use function range;
 use function str_contains;
@@ -372,6 +375,127 @@ class Sender extends Test
 	}
 	
 	/**
+	 * RULE: a service's name is made to fit what codesafe's door takes:
+	 * lower case, each run of anything outside letters, digits, - and _ one
+	 * dash, 32 at most, and none for a value that is no string or blank.
+	 * The Node sender's serviceName() answers the same for these values.
+	 * Falsify: send the name as configured — codesafe refuses the whole
+	 * report for a capital letter.
+	 */
+	public function aServicesNameIsMadeToFit(): bool
+	{
+		return CodesafeSender::serviceName(' Upload Service ') === 'upload-service'
+			&& CodesafeSender::serviceName('API_v2') === 'api_v2'
+			&& CodesafeSender::serviceName(str_repeat('x', 40)) === str_repeat('x', 32)
+			&& CodesafeSender::serviceName('api/v2  worker') === 'api-v2-worker'
+			&& CodesafeSender::serviceName('Ünïcode') === '-n-code'
+			&& CodesafeSender::serviceName('  ') === ''
+			&& CodesafeSender::serviceName('') === ''
+			&& CodesafeSender::serviceName(7) === ''
+			&& CodesafeSender::serviceName(null) === ''
+			&& CodesafeSender::serviceName(['upload']) === '';
+	}
+	
+	/**
+	 * RULE: a deployable that names itself says so with its list, and one
+	 * that names none sends the report it always sent, key for key.
+	 * Falsify: send the list without the name — two deployables of one
+	 * project replace each other's list.
+	 */
+	public function aNamedServiceGoesWithItsList(): bool
+	{
+		$installed = [['root' => ['name' => 'acme/shop'], 'versions' => [
+			'psr/log' => ['pretty_version' => '3.0.0', 'dev_requirement' => false],
+		]]];
+		$unnamed = CodesafeSender::inventoryPayload($installed, '8.3.9');
+		$named = CodesafeSender::inventoryPayload($installed, '8.3.9', 'upload');
+		
+		return array_keys($unnamed) === ['platform', 'core', 'php', 'items']
+			&& $unnamed === CodesafeSender::inventoryPayload($installed, '8.3.9', '')
+			&& $named === $unnamed + ['service' => 'upload'];
+	}
+	
+	/**
+	 * RULE: the config's `service` goes with the list in the form codesafe
+	 * takes, a renamed deployable says its list again at once, the same name
+	 * says nothing twice, and what an unnamed sender had said before still
+	 * stands. Falsify: leave the name out of what stands for a said list — a
+	 * renamed deployable's list stays under its old name for a day; or put
+	 * an empty name into it — every install says its list again.
+	 */
+	public function aRenamedServiceSaysItsListAgain(): bool
+	{
+		if(function_exists('apcu_enabled') === false || apcu_enabled() === false)
+		{
+			throw new SkipException('APCu is not enabled on this CLI');
+		}
+		
+		$told = (new Prefixer())->prefix(CodesafeSender::INVENTORY_PREFIX . 'told');
+		$lock = (new Prefixer())->prefix(CodesafeSender::INVENTORY_PREFIX . 'lock');
+		apcu_delete([$told, $lock]);
+		
+		try
+		{
+			$posted = [];
+			$say = function(mixed $service) use (&$posted): void
+			{
+				$sender = new class(new ArrayObject([
+					'enabled' => true,
+					'url' => 'https://console.invalid',
+					'key' => 'test-key',
+					'service' => $service,
+				])) extends CodesafeSender
+				{
+					public array $posted = [];
+					
+					public function sayInventory(): void
+					{
+						$this->maybeInventory();
+					}
+					
+					protected function installedStamp(): string
+					{
+						return '1.0.0';
+					}
+					
+					protected function installed(): array
+					{
+						return [['root' => ['name' => 'acme/shop'], 'versions' => [
+							'psr/log' => ['pretty_version' => '3.0.0', 'dev_requirement' => false],
+						]]];
+					}
+					
+					protected function post(
+						string $path,
+						string $json,
+					): int
+					{
+						$this->posted[] = json_decode($json, true)['service'] ?? 'none';
+						
+						return 202;
+					}
+				};
+				$sender->sayInventory();
+				array_push($posted, ...$sender->posted);
+			};
+			
+			// what a sender that names no service stored for this list
+			apcu_store($told, md5('1.0.0|https://console.invalid|test-key'), 60);
+			$say(null);
+			$say(' Upload Service ');
+			$say('upload-service');
+			$say('worker');
+			$say('');
+			
+			return $posted === ['upload-service', 'worker', 'none'];
+		}
+		finally
+		{
+			apcu_delete([$told, $lock]);
+		}
+	}
+	
+	/**
 	 * RULE: shieldVersion() reads the `shield` an ingest answer carries and
 	 * nothing else — '' for an answer without one, a version that is not a
 	 * string, a body that is not JSON (codesafe docs/plans/shield-auto-deploy.md P7.d)
@@ -627,6 +751,87 @@ class Sender extends Test
 				=== 'shop:' . CodesafeSender::SECURITY_PREFIX . 'shield:' . $minute
 			&& CodesafeSender::securityKey('shop', $minute, true)
 				!== CodesafeSender::securityKey('shop', $minute);
+	}
+	
+	/**
+	 * RULE: auth_success counts against a budget of its own. A wave of failed
+	 * logins that spent the app's cap leaves the login that succeeds after it
+	 * reported; its own cap spent drops it, whatever room the app's and the
+	 * Shield's have, and leaves their kinds reported. Falsify: count it
+	 * against allowSecurity() — the one report that says an account may have
+	 * been taken is dropped with the wave's.
+	 */
+	public function aLoginAfterFailuresHasABudgetOfItsOwn(): bool
+	{
+		$wave = $this->makeSender();
+		$wave->securityAllowed = false;
+		$wave->reportRefusal('auth_failure', 'login failed, over the cap');
+		$wave->reportRefusal('auth_success', 'login succeeded after 8 recent failures');
+		
+		$spent = $this->makeSender();
+		$spent->authSuccessAllowed = false;
+		$spent->reportRefusal('auth_success', 'over its own cap');
+		$dropped = $spent->queueCount() === 0;
+		$spent->reportRefusal('auth_failure', 'the app still reports');
+		$spent->reportRefusal('shield_block', 'the Shield still reports');
+		
+		return $wave->queueCount() === 1
+			&& $dropped
+			&& $spent->queueCount() === 2;
+	}
+	
+	/**
+	 * RULE: each budget asks a minute counter of its own with its own cap:
+	 * the app's kinds SECURITY_MAX_PER_MINUTE, auth_success
+	 * AUTH_SUCCESS_MAX_PER_MINUTE (20, the Node sender's number) under its
+	 * name, the Shield's kinds SHIELD_MAX_PER_MINUTE. Falsify: let
+	 * auth_success ask the app's counter with its own cap — the wave's failed
+	 * logins fill that counter, and the login after them is past 20 at once.
+	 */
+	public function eachBudgetAsksACounterOfItsOwn(): bool
+	{
+		$config = new ArrayObject(['enabled' => true, 'url' => 'https://console.invalid', 'key' => 'test-key']);
+		$sender = new class($config) extends CodesafeSender
+		{
+			/** @var list<array{string, int}> the counters asked, each with its cap */
+			public static array $asked = [];
+			
+			protected static function withinBudget(
+				string $key,
+				int $max,
+			): bool
+			{
+				self::$asked[] = [$key, $max];
+				
+				return true;
+			}
+		};
+		$sender::$asked = [];
+		$sender->reportRefusal('auth_failure', 'login failed');
+		$sender->reportRefusal('auth_success', 'login succeeded after 8 recent failures');
+		$sender->reportRefusal('shield_block', 'shield rule 7 refused GET /x');
+		$sender->reportRefusal('csrf_reject', 'a form without its token');
+		// each key without its minute, which may turn between two reports
+		$asked = [];
+		foreach($sender::$asked as [$key, $max])
+		{
+			$asked[] = [(string)preg_replace('~\d+$~', '', $key), $max];
+		}
+		$app = CodesafeSender::SECURITY_PREFIX;
+		$minute = 29248320;
+		
+		return $asked === [
+				[$app, CodesafeSender::SECURITY_MAX_PER_MINUTE],
+				[$app . 'auth_success:', CodesafeSender::AUTH_SUCCESS_MAX_PER_MINUTE],
+				[$app . 'shield:', CodesafeSender::SHIELD_MAX_PER_MINUTE],
+				[$app, CodesafeSender::SECURITY_MAX_PER_MINUTE],
+			]
+			&& CodesafeSender::AUTH_SUCCESS_MAX_PER_MINUTE === 20
+			&& CodesafeSender::securityKey('shop', $minute, lane: CodesafeSender::AUTH_SUCCESS)
+				=== 'shop:' . $app . 'auth_success:' . $minute
+			// the Shield's counter is the Shield's, whatever else is named
+			&& CodesafeSender::securityKey('shop', $minute, true, CodesafeSender::AUTH_SUCCESS)
+				=== CodesafeSender::securityKey('shop', $minute, true);
 	}
 	
 	/**
@@ -1195,6 +1400,9 @@ class Sender extends Test
 			/** the Shield's own cap, scripted the same way */
 			public bool $shieldAllowed = true;
 			
+			/** and auth_success's */
+			public bool $authSuccessAllowed = true;
+			
 			protected function allowSecurity(): bool
 			{
 				return $this->securityAllowed;
@@ -1203,6 +1411,11 @@ class Sender extends Test
 			protected function allowShield(): bool
 			{
 				return $this->shieldAllowed;
+			}
+			
+			protected function allowAuthSuccess(): bool
+			{
+				return $this->authSuccessAllowed;
 			}
 			
 			public function queueCount(): int

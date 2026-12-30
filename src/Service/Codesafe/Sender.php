@@ -68,6 +68,7 @@ use function json_encode;
 use function ksort;
 use function max;
 use function md5;
+use function mb_strtolower;
 use function mb_substr;
 use function min;
 use function preg_match;
@@ -156,6 +157,10 @@ use const PREG_SPLIT_NO_EMPTY;
  *                                       # to /api/v1/ingest/inventory once a day and after every composer
  *                                       # install — what codesafe matches against the CVE feeds. Needs url+key,
  *                                       # APCu and cve_enabled on the project (403 says so: asked again a day later).
+ *     service: ''                       # OPTIONAL: this deployable's name, where a project is several (an API
+ *                                       # beside a worker) with a vendor folder each: codesafe keeps each one's
+ *                                       # package list and no report replaces another's. Lower-case letters,
+ *                                       # digits, - and _, 32 at most (serviceName()).
  *     shield:                           # the Shield (Ovos\Service\Codesafe\Shield + the controller
  *       detect: yes                     # plugin Ovos\Plugins\Codesafe\Shield in plugins.default.http). detect =
  *       enforce: yes                    # pull this project's live rules from codesafe and OBSERVE every
@@ -244,6 +249,9 @@ class Sender extends Service
 	 */
 	public const int RETRY_DELAY_MS = 1000;
 	
+	/** the one kind of the app's that counts against a cap of its own (AUTH_SUCCESS_MAX_PER_MINUTE) */
+	public const string AUTH_SUCCESS = 'auth_success';
+	
 	/**
 	 * The closed kind vocabulary for type=security events (reportRefusal) —
 	 * mirrors codesafe's App::SECURITY_KINDS. A kind outside this list is
@@ -254,7 +262,7 @@ class Sender extends Service
 	 */
 	public const array SECURITY_KINDS = [
 		'auth_failure',
-		'auth_success',
+		self::AUTH_SUCCESS,
 		'csrf_reject',
 		'permission_denied',
 		'rate_limited',
@@ -296,6 +304,14 @@ class Sender extends Service
 	public const int SHIELD_MAX_PER_MINUTE = 60;
 	
 	/**
+	 * auth_success's cap, on a counter of its own: the failed logins of a
+	 * guessing wave spend SECURITY_MAX_PER_MINUTE, and the login that succeeds
+	 * after them is the report that an account may have been taken. The Node
+	 * sender keeps it apart the same way (maxAuthSuccessPerMinute)
+	 */
+	public const int AUTH_SUCCESS_MAX_PER_MINUTE = 20;
+	
+	/**
 	 * The security limiter's key namespace, beneath the install's own
 	 */
 	public const string SECURITY_PREFIX = 'ovos:codesafe:security:';
@@ -327,6 +343,12 @@ class Sender extends Service
 	public const string INVENTORY_SLUG = '~^[a-z0-9][a-z0-9._-]{0,99}$~';
 	
 	public const string INVENTORY_VERSION = '~^[0-9A-Za-z._-]{1,32}$~';
+	
+	/** what a service's name may not hold: each run of it becomes one dash (serviceName()) */
+	public const string SERVICE_OTHER = '~[^a-z0-9_-]+~';
+	
+	/** a service's name at most, as codesafe's door takes it */
+	public const int SERVICE_MAX = 32;
 	
 	/**
 	 * What codesafe's REPLAY needs to re-issue the request that failed
@@ -666,7 +688,7 @@ class Sender extends Service
 	{
 		if($this->isEnabled() === false
 			|| in_array($kind, self::SECURITY_KINDS, true) === false
-			|| (str_starts_with($kind, 'shield_') ? $this->allowShield() : $this->allowSecurity()) === false)
+			|| $this->allowKind($kind) === false)
 		{
 			return $this;
 		}
@@ -763,7 +785,9 @@ class Sender extends Service
 	 */
 	protected function allowSecurity(): bool
 	{
-		return self::withinBudget(self::securityKey(self::cachePrefix($this->app), intdiv(time(), 60)), self::SECURITY_MAX_PER_MINUTE);
+		$key = self::securityKey(self::cachePrefix($this->app ?? null), intdiv(time(), 60));
+		
+		return static::withinBudget($key, self::SECURITY_MAX_PER_MINUTE);
 	}
 	
 	/**
@@ -772,7 +796,39 @@ class Sender extends Service
 	 */
 	protected function allowShield(): bool
 	{
-		return self::withinBudget(self::securityKey(self::cachePrefix($this->app), intdiv(time(), 60), true), self::SHIELD_MAX_PER_MINUTE);
+		$key = self::securityKey(self::cachePrefix($this->app ?? null), intdiv(time(), 60), true);
+		
+		return static::withinBudget($key, self::SHIELD_MAX_PER_MINUTE);
+	}
+	
+	/**
+	 * auth_success's cap (AUTH_SUCCESS_MAX_PER_MINUTE), on a minute counter
+	 * apart from the two above, on the same terms
+	 */
+	protected function allowAuthSuccess(): bool
+	{
+		$prefix = self::cachePrefix($this->app ?? null);
+		$key = self::securityKey($prefix, intdiv(time(), 60), lane: self::AUTH_SUCCESS);
+		
+		return static::withinBudget($key, self::AUTH_SUCCESS_MAX_PER_MINUTE);
+	}
+	
+	/**
+	 * Whether the counter a kind counts against has room: the Shield's for
+	 * its kinds, auth_success's own, and the app's for every other kind
+	 */
+	protected function allowKind(
+		string $kind,
+	): bool
+	{
+		if(str_starts_with($kind, 'shield_'))
+		{
+			return $this->allowShield();
+		}
+		
+		return $kind === self::AUTH_SUCCESS
+			? $this->allowAuthSuccess()
+			: $this->allowSecurity();
 	}
 	
 	/** one more on an APCu minute counter (created with a TTL), and whether it is still within $max; true without APCu */
@@ -796,17 +852,22 @@ class Sender extends Service
 	 * The minute counter's APCu key: the install's configured cache prefix
 	 * in front of SECURITY_PREFIX, joined by the same Cache\Prefixer the
 	 * cache stores use. APCu belongs to the whole FPM pool, so without the
-	 * install's own namespace two of them share one budget.
+	 * install's own namespace two of them share one budget. $lane names a
+	 * counter beside the app's (a kind with a cap of its own); the Shield's
+	 * is `shield`.
 	 */
 	public static function securityKey(
 		?string $prefix,
 		int $minute,
 		bool $shield = false,
+		string $lane = '',
 	): string
 	{
-		// the Shield's counter beside the app's, under the same namespace
+		// the Shield's counter and a kind's own beside the app's, under the same namespace
+		$lane = $shield ? 'shield' : $lane;
+		
 		return (new Prefixer($prefix !== '' ? $prefix : null))
-			->prefix(self::SECURITY_PREFIX . ($shield ? 'shield:' : '') . $minute);
+			->prefix(self::SECURITY_PREFIX . ($lane === '' ? '' : $lane . ':') . $minute);
 	}
 	
 	/**
@@ -2470,12 +2531,16 @@ class Sender extends Service
 	 * matcher cannot read matches nothing, a branch read as a version would
 	 * match every advisory.
 	 *
+	 * A deployable that names itself ($service, see serviceName()) says so
+	 * with its list; without a name the report is the one it was.
+	 *
 	 * @param list<array{root?: array, versions?: array<string, array>}> $installed
-	 * @return array{platform: string, core: string, php: string, items: list<array<string, mixed>>}
+	 * @return array{platform: string, core: string, php: string, items: list<array<string, mixed>>, service?: string}
 	 */
 	public static function inventoryPayload(
 		array $installed,
 		string $php,
+		string $service = '',
 	): array
 	{
 		$items = [];
@@ -2513,13 +2578,36 @@ class Sender extends Service
 			}
 		}
 		ksort($items);
-		
-		return [
+		$report = [
 			'platform' => 'composer',
 			'core' => '',
 			'php' => $php,
 			'items' => array_values($items),
 		];
+		
+		return $service === ''
+			? $report
+			: $report + ['service' => $service];
+	}
+	
+	/**
+	 * The config's `service` as codesafe takes it: lower-case letters, digits,
+	 * - and _, SERVICE_MAX at most, each run of anything else a dash; '' when
+	 * none is named or the value is no string. The Node sender's
+	 * serviceName() answers the same.
+	 */
+	public static function serviceName(
+		mixed $value,
+	): string
+	{
+		if(is_string($value) === false)
+		{
+			return '';
+		}
+		
+		$name = preg_replace(self::SERVICE_OTHER, '-', mb_strtolower(trim($value), 'UTF-8'));
+		
+		return substr((string)$name, 0, self::SERVICE_MAX);
 	}
 	
 	/**
@@ -2530,6 +2618,7 @@ class Sender extends Service
 	 * project's CVE switch off (403), no endpoint (404), a refused report —
 	 * waits a day, no answer or a busy codesafe an hour. Needs APCu, the direct
 	 * transport and Composer 2's InstalledVersions; `inventory: no` silences it.
+	 * A deployable the config names (`service`) says its name with the list.
 	 */
 	protected function maybeInventory(): void
 	{
@@ -2541,8 +2630,11 @@ class Sender extends Service
 			return;
 		}
 		
-		// the instance and key ride the stamp: a moved project hears the list at once
-		$stamp = md5($this->installedStamp() . '|' . $this->config->url . '|' . $this->config->key);
+		$service = self::serviceName($this->config->service);
+		// the instance, the key and a service's name ride the stamp: a moved project
+		// and a renamed deployable hear the list at once
+		$stamp = md5($this->installedStamp() . '|' . $this->config->url . '|' . $this->config->key
+			. ($service === '' ? '' : '|' . $service));
 		$prefixer = new Prefixer(self::cachePrefix($this->app ?? null));
 		$told = $prefixer->prefix(self::INVENTORY_PREFIX . 'told');
 		if(apcu_fetch($told) === $stamp)
@@ -2557,7 +2649,8 @@ class Sender extends Service
 		}
 		
 		$php = PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION . '.' . PHP_RELEASE_VERSION;
-		$code = $this->post('/api/v1/ingest/inventory', (string)json_encode(self::inventoryPayload($this->installed(), $php)));
+		$report = self::inventoryPayload($this->installed(), $php, $service);
+		$code = $this->post('/api/v1/ingest/inventory', (string)json_encode($report));
 		apcu_store($told, $stamp, $code === 0 || $code === 429 || $code >= 500
 			? self::HELLO_RETRY
 			: self::HELLO_DAY);
